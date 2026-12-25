@@ -164,6 +164,7 @@ button:disabled {
 .ui-expand-morph {
   flex: 0 0 auto;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 0fr;
   transition: grid-template-rows var(--motion-standard) var(--motion-spring);
 }
@@ -174,6 +175,7 @@ button:disabled {
 
 .ui-expand-morph-inner {
   overflow: hidden;
+  min-width: var(--sp-0);
   min-height: var(--sp-0);
 }
 
@@ -562,13 +564,32 @@ button:disabled {
 @media (max-width: 52rem) {
   html,
   body {
+    width: 100%;
+    max-width: 100%;
     overflow-x: hidden;
   }
 
   .app-shell {
+    width: 100%;
+    max-width: 100%;
+    min-width: var(--sp-0);
     height: auto;
     min-height: 100vh;
-    overflow: visible;
+    overflow-x: hidden;
+    overflow-y: visible;
+  }
+
+  .topbar,
+  .ui-expand-morph,
+  .ui-expand-morph-inner,
+  .setup-drawer,
+  .workspace,
+  .sidebar,
+  .editor-pane,
+  .footer-bar {
+    width: 100%;
+    max-width: 100%;
+    min-width: var(--sp-0);
   }
 
   .topbar,
@@ -593,11 +614,29 @@ button:disabled {
     flex-direction: column;
   }
 
+  button,
+  .ui-btn,
+  .link-btn {
+    max-width: 100%;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .vehicle-meta,
+  .hint-text,
+  .setup-intro,
+  .draft-item-title,
+  .draft-item-sub {
+    overflow-wrap: anywhere;
+  }
+
   .sidebar {
     flex: 0 0 auto;
     border-right: none;
     border-bottom: var(--ui-border-w) solid var(--ui-border);
+    height: var(--sidebar-mobile-h);
     max-height: var(--sidebar-mobile-h);
+    overflow: hidden;
   }
 
   .editor-pane {
