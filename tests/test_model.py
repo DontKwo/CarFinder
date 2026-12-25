@@ -34,6 +34,26 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(denver["has_real_quote"])
         self.assertLess(denver["asking_otd_usd"], 43000.0)
 
+    def test_rebate_double_counting_is_blocked(self) -> None:
+        raw = load_profile(Path("data/sample_profile"))
+        inp = resolved_inputs(raw, "v")
+        # Asking price already equals MSRP (41895) - discount (1000) - rebate (1000) = 39895
+        inp["listings"][0]["asking_price_usd"] = 39895.0
+        inp["listings"][0]["dealer_discount_usd"] = 1000.0
+        inp["listings"][0]["rebates_usd"] = 1000.0
+        res = score_listings(inp, require_verified_urls=True)
+        denver = next(x for x in res["kept"] if x["listing_id"] == "sample_denver_01")
+        self.assertEqual(denver["rebates_usd"], 0.0)
+        self.assertTrue(any("auto_blocked_rebate_double_count" in warning for warning in denver["price_warnings"]))
+
+        # Explicit asking_includes_rebates = true also prevents double subtraction
+        inp2 = resolved_inputs(raw, "v")
+        inp2["listings"][0]["asking_includes_rebates"] = True
+        inp2["listings"][0]["rebates_usd"] = 1000.0
+        res2 = score_listings(inp2, require_verified_urls=True)
+        denver2 = next(x for x in res2["kept"] if x["listing_id"] == "sample_denver_01")
+        self.assertEqual(denver2["rebates_usd"], 0.0)
+
     def test_cli_generates_report_sources_and_drafts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             out_dir = Path(temp_dir) / "out"

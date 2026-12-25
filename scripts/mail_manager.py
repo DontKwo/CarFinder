@@ -9,6 +9,7 @@ import re
 import smtplib
 import ssl
 import sys
+import webbrowser
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
@@ -131,7 +132,13 @@ def _send_email(cfg: dict[str, Any], draft: dict[str, Any]) -> str:
 
 
 def _cmd_connect(args: argparse.Namespace) -> int:
-    addr = args.email or input("Your email address: ").strip()
+    sys.stdout.write(
+        "Tip: Use a dedicated car-shopping email account so dealers never spam your main inbox "
+        "and this tool never has access to your primary personal email.\n"
+    )
+    if args.open_signup:
+        webbrowser.open("https://accounts.google.com/SignUp")
+    addr = args.email or input("Your dedicated car-shopping email address: ").strip()
     provider = args.provider or infer_provider(addr)
     defaults = PROVIDER_SETTINGS.get(provider, {})
     secret = args.password or getpass.getpass("App password (saved only locally, never committed to git): ")
@@ -282,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     p_conn.add_argument("--smtp-port", default=None)
     p_conn.add_argument("--imap-host", default=None)
     p_conn.add_argument("--imap-port", default=None)
+    p_conn.add_argument("--open-signup", action="store_true", help="Open browser to create a fresh email account")
 
     p_list = sub.add_parser("list", help="List numbered email drafts")
     p_list.add_argument("drafts_dir", type=Path)

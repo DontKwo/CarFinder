@@ -108,6 +108,12 @@ def extract_listing_fields(html_text: str, final_url: str, status: int) -> dict[
         if prices:
             price_usd = min(prices)
 
+    lowered = html_text.lower()
+    after_incentives = any(
+        marker in lowered
+        for marker in ("after incentives", "showpriceafterrebates = 'true'", "showconditionalrebates = 'true'")
+    )
+
     return {
         "url": final_url,
         "http_status": status,
@@ -115,6 +121,7 @@ def extract_listing_fields(html_text: str, final_url: str, status: int) -> dict[
         "vehicle_name": vehicle_name,
         "vin": vin,
         "price_usd": price_usd,
+        "after_incentives_detected": after_incentives,
         "mileage": mileage,
         "dealer_name": dealer_name,
     }

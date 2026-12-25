@@ -68,8 +68,8 @@ Each run copies previous `out/<profile>/results.json` to `results.prev.json` and
 ## 5. Automated Dealer Outreach & Reply Loop
 
 1. `carkit` writes itemized OTD quote request drafts under `out/<profile>/outreach_drafts/` as `.txt` previews, `.eml` one-click mail files, and `.json` records. Users can ask for more drafts (`--top N` / `--all-drafts`) or ask the AI to rewrite any draft.
-2. `scripts/mail_manager.py` provides a single-command email sign-in (`connect`, auto-detecting Gmail/Outlook/Yahoo/iCloud into a gitignored `.mail_account.json`), numbered draft listing/editing (`list`, `show`, `edit`), and approval-gated sending (`send --pick ...` requires per-email approval unless `--approve-all` is explicitly granted).
-3. `scripts/mail_manager.py check-replies` monitors the connected inbox for dealer replies, extracts quoted OTD/selling/doc/add-on numbers into `data/<profile>/quotes.toml`, and flags threads needing follow-up so `python -m carkit` re-ranks using hard dealer quotes.
+2. `scripts/mail_manager.py` recommends creating a fresh disposable car-shopping email (`connect --open-signup`) so dealers cannot spam the buyer's primary inbox and the AI never accesses personal mail. It requires one-by-one draft approval (`list`, `show`, `edit`, `send --pick ...`) unless `--approve-all` is explicitly granted.
+3. `scripts/mail_manager.py check-replies` runs only when the buyer requests a reply check (unless continuous monitoring is explicitly requested), parsing quoted numbers into `data/<profile>/quotes.toml` and flagging follow-ups.
 
 ## Related Documentation
 

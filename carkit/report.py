@@ -139,7 +139,7 @@ def write_report(
                 [
                     f"### #{item['rank']} {item['label']} ({item['dealer_name']})",
                     f"- **VIN / Stock**: `{item['vin'] or 'N/A'}` / `{item['stock_number'] or 'N/A'}` | Color: {item['exterior_color'] or 'N/A'} / {item['interior_color'] or 'N/A'} | DOM: {item['days_on_market']}d",
-                    f"- **Pricing**: MSRP ${item['msrp_usd']:,.0f}, Ask ${item['asking_price_usd']:,.0f}, Add-ons ${item['addons_usd']:,.0f}, Doc ${item['doc_fee_usd']:,.0f} -> **Asking OTD ${item['asking_otd_usd']:,.0f}**",
+                    f"- **Pricing**: MSRP ${item['msrp_usd']:,.0f}, Ask ${item['asking_price_usd']:,.0f}, Extra Rebates Applied ${item['rebates_usd']:,.0f}, Add-ons ${item['addons_usd']:,.0f}, Doc ${item['doc_fee_usd']:,.0f} -> **Asking OTD ${item['asking_otd_usd']:,.0f}**",
                     f"- **Negotiation**: Open at **${neg['aggressive_offer_usd']:,.0f}**, target selling price **${neg['target_selling_price_usd']:,.0f}** (Target OTD **${item['target_otd_usd']:,.0f}**, walk away above ${neg['walk_away_selling_price_usd']:,.0f})",
                     f"- **Financing & TCO**: Best finance path `{fin['best_finance_option']}` (CU ${fin['cu_monthly_usd']:,.0f}/mo). Annual fuel ${tco['annual_fuel_usd']:,.0f}/yr. Net TCO ${tco['net_tco_usd']:,.0f}",
                     f"- **Preferred Features**: matched {', '.join(item['matched_preferred_features']) or 'none'}. Missing {', '.join(item['missing_preferred_features']) or 'none'}",

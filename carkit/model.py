@@ -72,6 +72,47 @@ def _check_constraints(
     return reasons
 
 
+def _resolve_pricing(
+    listing: dict[str, Any],
+    trim: dict[str, Any],
+    quote: dict[str, Any] | None,
+    fees_cfg: dict[str, Any],
+) -> tuple[float, float, float, float, float, list[str]]:
+    """Resolve selling price, rebates, add-ons, and doc fee while guarding against double-counting."""
+    warnings: list[str] = []
+    asking = float(listing.get("asking_price_usd", trim.get("msrp_usd", 0.0)))
+    msrp = float(listing.get("msrp_usd", trim.get("msrp_usd", asking)))
+    addons = float(listing.get("dealer_addons_usd", 0.0))
+    doc_fee = float(listing.get("doc_fee_usd", fees_cfg.get("doc_fee_cap_usd", 200.0)))
+    rebates = float(listing.get("rebates_usd", trim.get("oem_cash_rebate_usd", 0.0)))
+    dealer_discount = float(listing.get("dealer_discount_usd", 0.0))
+
+    if quote:
+        asking = float(quote.get("quoted_selling_price_usd", asking))
+        addons = float(quote.get("addons_usd", 0.0))
+        doc_fee = float(quote.get("doc_fee_usd", doc_fee))
+        rebates = float(quote.get("rebates_included_usd", rebates))
+        if quote.get("quoted_otd_usd"):
+            return msrp, asking, rebates, addons, doc_fee, warnings
+
+    if bool(listing.get("asking_includes_doc_fee", False)):
+        asking = max(0.0, asking - doc_fee)
+        warnings.append("adjusted_asking_for_included_doc_fee")
+
+    explicit_flag = listing.get("asking_includes_rebates")
+    if explicit_flag is True:
+        if rebates > 0.0:
+            warnings.append(f"rebates_already_in_asking:${rebates:,.0f}")
+        rebates = 0.0
+    elif explicit_flag is None and rebates > 0.0 and msrp > 0.0 and asking < msrp:
+        implied_off = msrp - asking
+        if dealer_discount > 0.0 and abs(implied_off - (dealer_discount + rebates)) <= 100.0 or dealer_discount == 0.0 and abs(implied_off - rebates) <= 100.0:
+            warnings.append(f"auto_blocked_rebate_double_count:${rebates:,.0f}")
+            rebates = 0.0
+
+    return msrp, asking, rebates, addons, doc_fee, warnings
+
+
 def _evaluate_one(
     listing: dict[str, Any],
     trim: dict[str, Any],
@@ -93,17 +134,7 @@ def _evaluate_one(
     tax_reb_before = bool(tax_cfg.get("tax_rebates_before_tax", False))
     reg_fees = float(fees_cfg.get("registration_first_year_usd", 0.0))
 
-    asking = float(listing.get("asking_price_usd", trim.get("msrp_usd", 0.0)))
-    msrp = float(listing.get("msrp_usd", trim.get("msrp_usd", asking)))
-    addons = float(listing.get("dealer_addons_usd", 0.0))
-    doc_fee = float(listing.get("doc_fee_usd", fees_cfg.get("doc_fee_cap_usd", 200.0)))
-    rebates = float(listing.get("rebates_usd", trim.get("oem_cash_rebate_usd", 0.0)))
-
-    if quote:
-        asking = float(quote.get("quoted_selling_price_usd", asking))
-        addons = float(quote.get("addons_usd", 0.0))
-        doc_fee = float(quote.get("doc_fee_usd", doc_fee))
-        rebates = float(quote.get("rebates_included_usd", rebates))
+    msrp, asking, rebates, addons, doc_fee, price_warnings = _resolve_pricing(listing, trim, quote, fees_cfg)
 
     otd_ask = compute_otd(asking, rebates, addons, doc_fee, tax_rate, reg_fees, trade_credit, tax_reb_before)
     if quote and quote.get("quoted_otd_usd"):
@@ -189,6 +220,7 @@ def _evaluate_one(
         "msrp_usd": round(msrp, 2),
         "asking_price_usd": round(asking, 2),
         "rebates_usd": round(rebates, 2),
+        "price_warnings": price_warnings,
         "addons_usd": round(addons, 2),
         "doc_fee_usd": round(doc_fee, 2),
         "asking_otd_usd": round(asking_otd_usd, 2),

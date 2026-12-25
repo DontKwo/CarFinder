@@ -13,6 +13,7 @@ Search deeply and exhaustively across OEM locators, dealership websites, and agg
 - Search broadly across every city and major dealer group inside `max_drive_hours` / `max_drive_miles` (new, CPO, and used when eligible), not just the closest one or two stores.
 - Every listing in `data/<profile>/listings.toml` must point to a real vehicle detail page (VDP) checked during the current run.
 - Confirm exact trim, drivetrain, and packages (avoiding misclassified lower trims or gas-only VINs).
+- Check whether the dealer's advertised price already subtracts rebates or includes the doc fee (`after_incentives_detected` in `scrape_listing.py`). Set `asking_includes_rebates = true` or `asking_includes_doc_fee = true` in `listings.toml` so discounts and incentives are never subtracted twice.
 
 ## Workflow
 

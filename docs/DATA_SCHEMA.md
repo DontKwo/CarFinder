@@ -39,7 +39,8 @@ Verified live vehicles (`[[listings]]` array of tables).
 
 - `id`, `trim_id` (links to `trims.toml`), `condition` (`"new"` or `"used"`), `year`, `vin`, `stock_number`
 - `dealer_name`, `dealer_city`, `dealer_state`, `dealer_email`, `distance_miles`, `drive_hours`
-- `msrp_usd`, `asking_price_usd`, `dealer_discount_usd`, `dealer_addons_usd`, `doc_fee_usd`
+- `msrp_usd`, `asking_price_usd`, `dealer_discount_usd`, `dealer_addons_usd`, `doc_fee_usd`, `rebates_usd`
+- `asking_includes_rebates` (bool, optional: set `true` when `asking_price_usd` already subtracts OEM cash rebates), `asking_includes_doc_fee` (bool, optional)
 - `mileage`, `exterior_color`, `interior_color`, `days_on_market`, `in_transit` (bool)
 - `url`, `url_status` (integer, must be `200` to pass verification), `retrieved` (ISO date)
 
