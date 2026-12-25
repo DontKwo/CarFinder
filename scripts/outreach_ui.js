@@ -6,6 +6,11 @@
     contact: { first_name: "", last_name: "", email: "", phone: "", home_zip: "" },
     drafts: [],
     formPreviews: {},
+    submitQueue: [],
+    queuedListingIds: {},
+    activeSubmitListingId: "",
+    queueRunning: false,
+    submitNotes: {},
     selectedIndex: 0,
     dirty: false,
     busy: false,
@@ -482,6 +487,8 @@
 
   function effectiveState(draft) {
     if (draft.status === "sent") return "sent";
+    if (state.activeSubmitListingId && state.activeSubmitListingId === draft.listing_id) return "submitting";
+    if (draft.listing_id && state.queuedListingIds[draft.listing_id]) return "queued";
     if ((draft.ai_revision_note || "").trim()) return "revise";
     if (draft.approved) return "approved";
     if (draft.status === "skipped") return "skipped";
@@ -491,6 +498,8 @@
   function stateLabel(draftState) {
     const labels = {
       sent: "Sent",
+      submitting: "Submitting",
+      queued: "Queued",
       revise: "AI Edit",
       approved: "Approved",
       skipped: "Skipped",
@@ -611,7 +620,9 @@
       elements.draftList.appendChild(btn);
     });
 
-    elements.sidebarSummary.textContent = `${approvedCount} approved, ${sentCount} sent, ${reviseCount} AI edits`;
+    const queueCount = state.submitQueue.length + (state.activeSubmitListingId ? 1 : 0);
+    const queueSuffix = queueCount > 0 ? `, ${queueCount} submitting` : "";
+    elements.sidebarSummary.textContent = `${approvedCount} approved, ${sentCount} sent, ${reviseCount} AI edits${queueSuffix}`;
     if (hasEmailRecipients()) {
       elements.btnSendApproved.textContent = `Send Approved (${approvedCount})`;
       elements.btnSendApproved.disabled = approvedCount === 0 || state.busy;
@@ -627,6 +638,9 @@
       return;
     }
     const isSent = draft.status === "sent";
+    const isBusySubmit = Boolean(
+      draft.listing_id && (state.activeSubmitListingId === draft.listing_id || state.queuedListingIds[draft.listing_id])
+    );
     const headingVehicle = draft.vehicle_label || draft.listing_id || "Vehicle Draft";
     elements.draftHeading.textContent = `#${draft.rank || state.selectedIndex + 1} ${headingVehicle}`;
     const dist = draft.distance_miles ? `${Math.round(draft.distance_miles)} mi` : "";
@@ -661,11 +675,20 @@
     elements.fieldTo.disabled = isSent;
     elements.fieldSubject.disabled = isSent;
     elements.fieldBody.disabled = isSent;
-    elements.btnApprove.disabled = isSent;
+    elements.btnApprove.disabled = isSent || isBusySubmit;
     if (!hasToEmail) {
-      elements.btnApprove.textContent = isSent ? "Sent" : "Verify & Fill Form";
+      elements.btnApprove.textContent = isSent
+        ? "Sent"
+        : state.activeSubmitListingId === draft.listing_id
+          ? "Submitting in Background..."
+          : state.queuedListingIds[draft.listing_id]
+            ? "Queued in Background..."
+            : "Verify & Fill Form";
     } else {
       elements.btnApprove.textContent = draft.approved ? "Approved (Next)" : "Approve & Next";
+    }
+    if (draft.listing_id && state.submitNotes[draft.listing_id] && !isSent) {
+      elements.formNote.textContent = state.submitNotes[draft.listing_id];
     }
     elements.btnSkip.disabled = isSent;
     elements.btnSaveDraft.disabled = isSent;
@@ -862,6 +885,15 @@
   }
 
   async function finishAndClose(action, button) {
+    if (state.queueRunning || state.submitQueue.length > 0 || state.activeSubmitListingId) {
+      const remaining = state.submitQueue.length + (state.activeSubmitListingId ? 1 : 0);
+      showStatus(
+        elements.globalStatus,
+        `Still finishing ${remaining} background submission(s). Wait until they finish before closing.`,
+        "info"
+      );
+      return;
+    }
     await saveCurrentIfDirty();
     pulseConfirm(button);
     const result = await apiRequest("/api/finish", {
@@ -1097,42 +1129,116 @@
       }
     });
 
-    async function fillCurrentDraftInBrowser(submitAfterFill, consentAcknowledged) {
-      await saveCurrentIfDirty();
+    async function fillOnlyDraftInBrowser(targetIndex, formHref, consentAcknowledged) {
+      const targetDraft = state.drafts[targetIndex];
+      if (!targetDraft) return;
       elements.btnApprove.disabled = true;
-      elements.btnApprove.textContent = submitAfterFill ? "Submitting in Background..." : "Opening & Filling...";
+      elements.btnApprove.textContent = "Opening & Filling...";
       try {
-        const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
         const res = await apiRequest("/api/form/fill", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            index: state.selectedIndex,
+            index: targetIndex,
             form_url: formHref,
-            submit: Boolean(submitAfterFill),
+            submit: false,
             consent_acknowledged: Boolean(consentAcknowledged),
           }),
         });
         if (res.draft) {
-          state.drafts[state.selectedIndex] = res.draft;
+          state.drafts[targetIndex] = res.draft;
+        }
+        if (targetDraft.listing_id) {
+          state.submitNotes[targetDraft.listing_id] = res.message || "";
         }
         renderSidebar();
         renderEditor();
-        if (!submitAfterFill || res.submitted) {
-          pulseConfirm(elements.btnApprove);
-        }
-        const tone = submitAfterFill
-          ? (res.submitted ? "success" : res.has_captcha ? "info" : "error")
-          : (res.has_captcha ? "info" : "success");
-        showStatus(elements.globalStatus, res.message, tone);
+        pulseConfirm(elements.btnApprove);
+        showStatus(elements.globalStatus, res.message, res.has_captcha ? "info" : "success");
       } catch (err) {
         showStatus(elements.globalStatus, err.message, "error");
       } finally {
-        const current = state.drafts[state.selectedIndex];
-        const isSent = Boolean(current && current.status === "sent");
-        elements.btnApprove.disabled = isSent;
-        elements.btnApprove.textContent = isSent ? "Sent" : "Verify & Fill Form";
+        renderEditor();
       }
+    }
+
+    async function drainSubmitQueue() {
+      if (state.queueRunning) return;
+      state.queueRunning = true;
+      try {
+        while (state.submitQueue.length > 0) {
+          const job = state.submitQueue.shift();
+          if (!job) continue;
+          delete state.queuedListingIds[job.listingId];
+          state.activeSubmitListingId = job.listingId;
+          renderSidebar();
+          renderEditor();
+          showStatus(
+            elements.globalStatus,
+            `Submitting ${job.dealerName} in background... (${state.submitQueue.length} remaining in queue)`,
+            "info"
+          );
+          try {
+            const res = await apiRequest("/api/form/fill", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                index: job.index,
+                form_url: job.formUrl,
+                submit: true,
+                consent_acknowledged: Boolean(job.consentAck),
+              }),
+            });
+            const matchIdx = state.drafts.findIndex(function (d) {
+              return d.listing_id === job.listingId;
+            });
+            const writeIdx = matchIdx >= 0 ? matchIdx : job.index;
+            if (res.draft) {
+              state.drafts[writeIdx] = res.draft;
+            }
+            state.submitNotes[job.listingId] = res.message || "";
+            const tone = res.submitted ? "success" : res.has_captcha ? "info" : "error";
+            showStatus(elements.globalStatus, `${job.dealerName}: ${res.message}`, tone);
+          } catch (err) {
+            state.submitNotes[job.listingId] = err.message || "Background submit failed.";
+            showStatus(elements.globalStatus, `${job.dealerName}: ${err.message}`, "error");
+          } finally {
+            state.activeSubmitListingId = "";
+            renderSidebar();
+            renderEditor();
+          }
+        }
+      } finally {
+        state.queueRunning = false;
+        state.activeSubmitListingId = "";
+        renderSidebar();
+        renderEditor();
+      }
+    }
+
+    function enqueueBackgroundSubmit(targetIndex, formHref, consentAcknowledged) {
+      const targetDraft = state.drafts[targetIndex];
+      if (!targetDraft || !targetDraft.listing_id) return;
+      if (state.activeSubmitListingId === targetDraft.listing_id || state.queuedListingIds[targetDraft.listing_id]) {
+        return;
+      }
+      state.queuedListingIds[targetDraft.listing_id] = true;
+      state.submitQueue.push({
+        index: targetIndex,
+        listingId: targetDraft.listing_id,
+        dealerName: targetDraft.dealer_name || targetDraft.listing_id,
+        formUrl: formHref,
+        consentAck: Boolean(consentAcknowledged),
+      });
+      renderSidebar();
+      renderEditor();
+      const totalWaiting = state.submitQueue.length + (state.activeSubmitListingId ? 1 : 0);
+      showStatus(
+        elements.globalStatus,
+        `Queued ${targetDraft.dealer_name || "dealer"} for background submission (${totalWaiting} active). You can move to the next dealer now.`,
+        "info"
+      );
+      drainSubmitQueue();
     }
 
     elements.btnInspectAllForms.addEventListener("click", function () {
@@ -1188,17 +1294,21 @@
     });
 
     elements.btnMappingFillOnly.addEventListener("click", async function () {
+      const targetIndex = state.selectedIndex;
+      const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
       const consentAck = Boolean(elements.inputMappingConsent.checked);
       closeMappingModal();
       await saveDraftToServer({ approved: true, status: "draft" });
-      await fillCurrentDraftInBrowser(false, consentAck);
+      await fillOnlyDraftInBrowser(targetIndex, formHref, consentAck);
     });
 
     elements.btnMappingFillSubmit.addEventListener("click", async function () {
+      const targetIndex = state.selectedIndex;
+      const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
       const consentAck = Boolean(elements.inputMappingConsent.checked);
       closeMappingModal();
       await saveDraftToServer({ approved: true, status: "draft" });
-      await fillCurrentDraftInBrowser(true, consentAck);
+      enqueueBackgroundSubmit(targetIndex, formHref, consentAck);
     });
 
     elements.btnToggleSetup.addEventListener("click", function () {

@@ -6,13 +6,17 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from carkit.inputs import load_profile, resolved_inputs
 from carkit.model import score_listings
 from carkit.negotiation import compute_negotiation_targets
 from carkit.report import write_outreach_drafts
-from scripts.form_helper import compact_message_for_limit, parse_html_form_fields
+from scripts.form_helper import (
+    _verify_submission_after_click,
+    compact_message_for_limit,
+    parse_html_form_fields,
+)
 from scripts.mail_manager import (
     _create_review_server,
     _send_selected_drafts,
@@ -535,6 +539,22 @@ class ScriptTests(unittest.TestCase):
         consent_parsed = parse_html_form_fields(consent_html, "https://dealer.example.com/contact", draft, contact)
         self.assertEqual(len(consent_parsed["required_checkboxes"]), 1)
         self.assertIn("I agree to terms", consent_parsed["required_checkboxes"][0]["box_name"])
+
+        fake_cdp = MagicMock()
+        fake_cdp.eval.side_effect = [{"loading": False, "captchaChallenge": False, "errMsgs": ["Phone invalid"], "confirmed": False}]
+        confirmed, post_cap, errs = _verify_submission_after_click(fake_cdp, "https://dealer.example.com/contact", "1")
+        self.assertFalse(confirmed)
+        self.assertFalse(post_cap)
+        self.assertEqual(errs, ["Phone invalid"])
+
+        fake_cdp_ok = MagicMock()
+        fake_cdp_ok.eval.side_effect = [{"loading": False, "captchaChallenge": False, "errMsgs": [], "confirmed": True}]
+        confirmed_ok, post_cap_ok, errs_ok = _verify_submission_after_click(
+            fake_cdp_ok, "https://dealer.example.com/contact", "1"
+        )
+        self.assertTrue(confirmed_ok)
+        self.assertFalse(post_cap_ok)
+        self.assertEqual(errs_ok, [])
 
 
 if __name__ == "__main__":

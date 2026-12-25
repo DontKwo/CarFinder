@@ -362,7 +362,9 @@ button:disabled {
   color: var(--ui-success);
 }
 
-.status-tag[data-state="revise"] {
+.status-tag[data-state="revise"],
+.status-tag[data-state="submitting"],
+.status-tag[data-state="queued"] {
   background-color: var(--ui-warn-bg);
   color: var(--ui-warn);
 }

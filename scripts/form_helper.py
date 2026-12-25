@@ -1141,6 +1141,27 @@ def _build_post_fill_validation_script(compact_300: str, compact_250: str) -> st
 }})()"""
 
 
+def _dismiss_cookie_banners_script() -> str:
+    return """(() => {
+  const rejectRx = /deny|reject|decline|necessary only|dismiss|close|no thanks/i;
+  const acceptRx = /allow all|accept all|accept|got it|agree|ok/i;
+  const containers = Array.from(document.querySelectorAll(
+    ".ca-banner, #ca-banner, [id*='cookie' i], [class*='cookie' i], [id*='consent' i], [class*='consent' i], #onetrust-banner-sdk"
+  )).filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 40 && r.height > 20 && window.getComputedStyle(el).display !== "none";
+  });
+  const btns = containers.flatMap(c => Array.from(c.querySelectorAll("button, [role='button']"))).filter(b => {
+    const r = b.getBoundingClientRect();
+    return !b.disabled && r.width > 12 && r.height > 12 && window.getComputedStyle(b).display !== "none";
+  });
+  const pick = btns.find(b => rejectRx.test((b.textContent || "").trim())) || btns.find(b => acceptRx.test((b.textContent || "").trim()));
+  if (!pick) return false;
+  pick.click();
+  return true;
+})()"""
+
+
 def _build_submit_button_coords_script() -> str:
     return """(() => {
   const rx = /^(submit|send|send message|send request|send inquiry|request quote|get quote|get e-?price|confirm availability|submit inquiry|submit form|let'?s talk)$/i;
@@ -1159,18 +1180,28 @@ def _build_submit_button_coords_script() -> str:
     return el.type === "submit" || rx.test(txt);
   });
   if (!target) return null;
-  target.scrollIntoView({ block: "center" });
+  target.scrollIntoView({ block: "center", inline: "center" });
   const box = target.getBoundingClientRect();
-  return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
+  const cx = Math.round(box.left + box.width / 2);
+  const cy = Math.round(box.top + box.height / 2);
+  const topEl = document.elementFromPoint(cx, cy);
+  const uncovered = Boolean(topEl && (topEl === target || target.contains(topEl)));
+  if (!uncovered) {
+    target.click();
+  }
+  return { x: cx, y: cy, uncovered };
 })()"""
 
 
 def _build_post_submit_confirm_script(pre_url: str) -> str:
     pre_json = json.dumps(pre_url)
     return f"""(() => {{
+  if (document.readyState === "loading") {{
+    return {{ loading: true }};
+  }}
   const preUrl = {pre_json};
   const errRx = /character limit|too long|exceed|invalid|required|please enter|must be|maximum|error/i;
-  const confirmRx = /thank you|thanks for|we received|will be in touch|will contact|message sent|has been sent|has been submitted|inquiry sent|request submitted|successfully submitted|confirmation/i;
+  const confirmRx = /thank you|thanks for|we received|we've received|will be in touch|will contact|get back to you|message sent|has been sent|has been submitted|your inquiry|inquiry sent|request submitted|successfully submitted|confirmation/i;
   const captchaChallenge = Boolean(document.querySelector("iframe[src*='recaptcha/api2/bframe'], .g-recaptcha:not([style*='display: none']), iframe[src*='turnstile']"));
   const bodyText = (document.body ? document.body.innerText : "").replace(/\\s+/g, " ").trim();
   const forms = Array.from(document.querySelectorAll("form")).filter(f => f.querySelector("textarea, input[type='email']"));
@@ -1189,9 +1220,10 @@ def _build_post_submit_confirm_script(pre_url: str) -> str:
       if (r.width > 0 && r.height > 0 && errRx.test(t)) errMsgs.push(t);
     }}
   }}
-  const hasConfirmText = confirmRx.test(bodyText);
-  const confirmed = !captchaChallenge && errMsgs.length === 0 && (urlChanged || (hasConfirmText && (!formVisible || taEmpty)) || (!formVisible && hasConfirmText));
-  return {{ confirmed, captchaChallenge, errMsgs, urlChanged, hasConfirmText, formVisible, taEmpty }};
+  const successEl = Boolean(document.querySelector("#ContactUsSuccess, .alert-success, .thank-you, .confirmation-message"));
+  const hasConfirmText = confirmRx.test(bodyText) || successEl;
+  const confirmed = !captchaChallenge && errMsgs.length === 0 && (urlChanged || (hasConfirmText && (!formVisible || taEmpty || successEl)) || (!formVisible && hasConfirmText));
+  return {{ loading: false, confirmed, captchaChallenge, errMsgs, urlChanged, hasConfirmText, formVisible, taEmpty }};
 }})()"""
 
 
@@ -1202,10 +1234,10 @@ def _verify_submission_after_click(
 ) -> tuple[bool, bool, list[str]]:
     """Poll briefly after clicking Submit to verify real confirmation instead of assuming click succeeded."""
     confirm_script = _build_post_submit_confirm_script(pre_url)
-    for _ in range(15):
+    for _ in range(25):
         time.sleep(0.4)
         status = cdp.eval(confirm_script)
-        if not isinstance(status, dict):
+        if not isinstance(status, dict) or status.get("loading"):
             continue
         if status.get("captchaChallenge"):
             return False, True, []
@@ -1252,10 +1284,13 @@ def _run_cdp_autofill_loop(
                     missing_now = list(result.get("missingRequired", []))
                     captcha_now = bool(result.get("hasCaptcha", False))
                     if submit and not captcha_now and not missing_now and not validation_errors:
+                        if cdp.eval(_dismiss_cookie_banners_script()):
+                            time.sleep(0.35)
                         submit_coords = cdp.eval(_build_submit_button_coords_script())
-                        if isinstance(submit_coords, dict) and submit_coords.get("x") and submit_coords.get("y"):
+                        if isinstance(submit_coords, dict):
                             pre_url = str(cdp.eval("location.href") or "")
-                            cdp.click_point(int(submit_coords["x"]), int(submit_coords["y"]))
+                            if submit_coords.get("uncovered") and submit_coords.get("x") and submit_coords.get("y"):
+                                cdp.click_point(int(submit_coords["x"]), int(submit_coords["y"]))
                             submitted, post_captcha, post_errs = _verify_submission_after_click(
                                 cdp, pre_url, validation_script
                             )
