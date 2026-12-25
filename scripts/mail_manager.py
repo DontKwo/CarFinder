@@ -383,6 +383,7 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
         "done_event": threading.Event(),
         "action": "done",
         "seen_client": False,
+        "active_streams": 0,
         "last_ping": time.monotonic(),
         "closing": False,
     }
@@ -420,6 +421,27 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                 return
             if route == "/outreach_ui.js":
                 self._send_bytes(HTTPStatus.OK, "application/javascript; charset=utf-8", _load_ui_asset("outreach_ui.js"))
+                return
+            if route == "/api/events":
+                state["seen_client"] = True
+                with lock:
+                    state["active_streams"] = int(state["active_streams"]) + 1
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    while not state["done_event"].wait(timeout=1.0):
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"event: close\ndata: 1\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    state["last_ping"] = time.monotonic()
+                finally:
+                    with lock:
+                        state["active_streams"] = max(0, int(state["active_streams"]) - 1)
+                    state["last_ping"] = time.monotonic()
                 return
             if route == "/api/ping":
                 state["seen_client"] = True
@@ -556,7 +578,11 @@ def _cmd_review(args: argparse.Namespace) -> int:
         sys.stdout.flush()
 
         while not state["done_event"].wait(timeout=0.5):
-            if state["seen_client"] and (time.monotonic() - state["last_ping"] > 6.5):
+            if (
+                state["seen_client"]
+                and int(state["active_streams"]) <= 0
+                and (time.monotonic() - state["last_ping"] > 4.0)
+            ):
                 state["action"] = "window_closed"
                 break
     except KeyboardInterrupt:

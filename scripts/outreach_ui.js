@@ -748,18 +748,26 @@
     } catch (err) {
       showStatus(elements.globalStatus, err.message, "error");
     }
-    setInterval(async function () {
-      try {
-        const res = await fetch("/api/ping");
-        if (!res.ok) return;
-        const body = await res.json();
-        if (body.closing) {
-          window.close();
+    if (window.EventSource) {
+      const eventSource = new EventSource("/api/events");
+      eventSource.addEventListener("close", function () {
+        eventSource.close();
+        window.close();
+      });
+    } else {
+      setInterval(async function () {
+        try {
+          const res = await fetch("/api/ping");
+          if (!res.ok) return;
+          const body = await res.json();
+          if (body.closing) {
+            window.close();
+          }
+        } catch (_err) {
+          return;
         }
-      } catch (_err) {
-        return;
-      }
-    }, 2000);
+      }, 2000);
+    }
   }
 
   init();
