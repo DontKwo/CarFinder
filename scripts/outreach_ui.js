@@ -60,7 +60,6 @@
     const accountPill = createNode("span", { class: "account-pill", id: "account-pill", "data-connected": "false" }, [accountPillText]);
 
     const btnToggleContact = makeButton("btn-toggle-contact", "Contact Info", "Edit your name, email, and phone used for forms", "ui-btn-subtle", "frequent");
-    const btnInspectAllForms = makeButton("btn-inspect-all-forms", "Inspect All Forms", "Check all dealer contact forms in the background for required fields and character limits", "ui-btn-subtle", "rare");
     const btnToggleSetup = makeButton("btn-toggle-setup", "Email Setup", "Open or hide email account setup", "ui-btn-subtle", "frequent");
     const btnTheme = makeButton("btn-theme", "Theme", "Switch light or dark theme", "", "frequent");
     const btnCloseTop = makeButton("btn-close-top", "Done & Close", "Close review window and return to assistant", "", "frequent");
@@ -70,7 +69,7 @@
         createNode("h1", { text: "Quote Email Review" }),
         accountPill,
       ]),
-      createNode("div", { class: "topbar-actions" }, [btnInspectAllForms, btnToggleContact, btnToggleSetup, btnTheme, btnCloseTop]),
+      createNode("div", { class: "topbar-actions" }, [btnToggleContact, btnToggleSetup, btnTheme, btnCloseTop]),
     ]);
 
     const btnHideContact = makeButton("btn-hide-contact", "Hide Contact Info", "Collapse your contact details panel", "", "frequent");
@@ -226,19 +225,11 @@
       title: "Open the detected dealer contact form page in your default browser",
       text: "Open Form Page",
     });
-    const btnFillForm = makeButton(
-      "btn-fill-form",
-      "Verify & Fill Form in Browser",
-      "Review every field mapping in-app before opening Chrome and filling this contact form",
-      "ui-btn-primary",
-      "rare"
-    );
     const formNote = createNode("p", { class: "hint-text", id: "form-note", text: "Checking dealer contact form..." });
     const formPreviewGrid = createNode("div", { class: "form-preview-grid", id: "form-preview-grid" });
     const formPreviewCard = createNode("div", { class: "form-preview-card", id: "form-preview-card", hidden: true }, [
       createNode("div", { class: "form-preview-head" }, [
         createNode("div", { class: "form-preview-title" }, [formBadge, formUrlLink]),
-        btnFillForm,
       ]),
       formNote,
       formPreviewGrid,
@@ -291,6 +282,7 @@
     const btnMoreToggle = makeButton("btn-more-toggle", "More options", "Show Gmail Web, copy text, and close controls", "ui-btn-subtle", "frequent");
     btnMoreToggle.setAttribute("aria-expanded", "false");
 
+    const btnInspectAllForms = makeButton("btn-inspect-all-forms", "Re-check Forms", "Re-inspect all dealer contact forms for required fields and character limits", "", "frequent");
     const btnGmailWeb = makeButton("btn-gmail-web", "Open in Gmail Web", "Open prefilled draft in Gmail Web", "", "frequent");
     const btnCopyFormatted = makeButton("btn-copy-formatted", "Copy Subject & Message", "Copy formatted email text to clipboard", "", "frequent");
     const btnMarkSent = makeButton("btn-mark-sent", "Mark as Sent Manually", "Mark this draft as sent", "", "frequent");
@@ -298,7 +290,7 @@
 
     const moreDrawerWrap = createNode("div", { class: "ui-expand-morph", id: "more-drawer-wrap", "data-open": "false" }, [
       createNode("div", { class: "ui-expand-morph-inner" }, [
-        createNode("div", { class: "more-drawer-row" }, [btnGmailWeb, btnCopyFormatted, btnMarkSent, btnDoneClose]),
+        createNode("div", { class: "more-drawer-row" }, [btnInspectAllForms, btnGmailWeb, btnCopyFormatted, btnMarkSent, btnDoneClose]),
       ]),
     ]);
 
@@ -335,10 +327,17 @@
     ]);
     const mappingTable = createNode("div", { class: "mapping-table", id: "mapping-table" });
     const btnMappingCancel = makeButton("btn-mapping-cancel", "Back to Edits", "Cancel and edit draft or contact details", "", "frequent");
-    const btnMappingApproveFill = makeButton(
-      "btn-mapping-approve-fill",
-      "Approve & Fill in Browser",
-      "Open this dealer contact form in Chrome and fill the exact fields shown above",
+    const btnMappingFillOnly = makeButton(
+      "btn-mapping-fill-only",
+      "Fill Only (Review in Browser)",
+      "Open this dealer contact form in Chrome and fill all fields without submitting",
+      "",
+      "rare"
+    );
+    const btnMappingFillSubmit = makeButton(
+      "btn-mapping-fill-submit",
+      "Fill & Submit",
+      "Open this dealer contact form in Chrome, fill all fields, and submit when no security check blocks submission",
       "ui-btn-primary",
       "rare"
     );
@@ -347,7 +346,7 @@
       mappingDesc,
       mappingPhoneBox,
       mappingTable,
-      createNode("div", { class: "modal-actions" }, [btnMappingCancel, btnMappingApproveFill]),
+      createNode("div", { class: "modal-actions" }, [btnMappingCancel, btnMappingFillOnly, btnMappingFillSubmit]),
     ]);
 
     root.appendChild(topbar);
@@ -380,7 +379,6 @@
       formPreviewCard: formPreviewCard,
       formBadge: formBadge,
       formUrlLink: formUrlLink,
-      btnFillForm: btnFillForm,
       formNote: formNote,
       formPreviewGrid: formPreviewGrid,
       btnOpenGmailSignup: btnOpenGmailSignup,
@@ -431,7 +429,8 @@
       btnMappingSavePhone: btnMappingSavePhone,
       mappingTable: mappingTable,
       btnMappingCancel: btnMappingCancel,
-      btnMappingApproveFill: btnMappingApproveFill,
+      btnMappingFillOnly: btnMappingFillOnly,
+      btnMappingFillSubmit: btnMappingFillSubmit,
     };
   }
 
@@ -513,6 +512,9 @@
     const emailMode = hasEmailRecipients();
     elements.btnToggleSetup.hidden = !emailMode;
     elements.btnInspectAllForms.hidden = emailMode;
+    elements.btnApproveAll.hidden = !emailMode;
+    elements.btnSendApproved.hidden = !emailMode;
+    elements.btnGmailWeb.hidden = !emailMode;
 
     if (!emailMode) {
       elements.accountPill.dataset.connected = "true";
@@ -603,10 +605,8 @@
     elements.sidebarSummary.textContent = `${approvedCount} approved, ${sentCount} sent, ${reviseCount} AI edits`;
     if (hasEmailRecipients()) {
       elements.btnSendApproved.textContent = `Send Approved (${approvedCount})`;
-    } else {
-      elements.btnSendApproved.textContent = `Fill Approved Forms (${approvedCount})`;
+      elements.btnSendApproved.disabled = approvedCount === 0 || state.busy;
     }
-    elements.btnSendApproved.disabled = approvedCount === 0 || state.busy;
     elements.btnAiReviseClose.hidden = reviseCount === 0;
   }
 
@@ -654,7 +654,7 @@
     elements.fieldBody.disabled = isSent;
     elements.btnApprove.disabled = isSent;
     if (!hasToEmail) {
-      elements.btnApprove.textContent = draft.approved ? "Approved (Re-Fill Form)" : "Approve & Fill Form";
+      elements.btnApprove.textContent = isSent ? "Sent" : "Verify & Fill Form";
     } else {
       elements.btnApprove.textContent = draft.approved ? "Approved (Next)" : "Approve & Next";
     }
@@ -677,7 +677,7 @@
       parts.push(`${item.char_count} chars`);
     }
     if (item.adjusted_for_limit) parts.push("Shortened to fit");
-    return parts.join(" · ");
+    return parts.join(" | ");
   }
 
   function renderFormPreviewData(preview) {
@@ -685,9 +685,9 @@
     const hasAdjusted = Array.isArray(preview.adjusted_fields) && preview.adjusted_fields.length > 0;
     let badgeText = preview.badge || "Form Detected";
     if (hasMissing) {
-      badgeText += ` · Needs ${preview.missing_required_fields.join(", ")}`;
+      badgeText += ` | Needs ${preview.missing_required_fields.join(", ")}`;
     } else if (hasAdjusted) {
-      badgeText += " · Fit to limit";
+      badgeText += " | Fit to limit";
     }
     elements.formBadge.textContent = badgeText;
     elements.formBadge.dataset.state = (hasMissing || preview.has_captcha) ? "revise" : "approved";
@@ -710,7 +710,7 @@
       });
       let displayVal = String(item.value || "");
       if (item.role === "message" && displayVal.length > 140) {
-        displayVal = `${displayVal.slice(0, 140).replace(/\s+/g, " ")}... (click Verify & Fill Form to inspect full text)`;
+        displayVal = `${displayVal.slice(0, 140).replace(/\s+/g, " ")}... (open Verify & Fill Form to inspect full text)`;
       }
       const valNode = createNode("span", {
         class: "form-field-val",
@@ -720,7 +720,6 @@
       elements.formPreviewGrid.appendChild(keyNode);
       elements.formPreviewGrid.appendChild(valNode);
     });
-    elements.btnFillForm.disabled = !preview.form_url;
   }
 
   async function inspectDraftForm(index) {
@@ -795,7 +794,7 @@
       }
     } finally {
       elements.btnInspectAllForms.disabled = false;
-      elements.btnInspectAllForms.textContent = "Inspect All Forms";
+      elements.btnInspectAllForms.textContent = "Re-check Forms";
     }
   }
 
@@ -934,7 +933,16 @@
       ]);
       elements.mappingTable.appendChild(row);
     });
-    elements.btnMappingApproveFill.disabled = Boolean(missingReq.length > 0 || !preview.form_url);
+    elements.btnMappingFillOnly.disabled = Boolean(missingReq.length > 0 || !preview.form_url);
+    const submitBlocked = Boolean(missingReq.length > 0 || !preview.form_url || preview.has_captcha);
+    elements.btnMappingFillSubmit.disabled = submitBlocked;
+    if (preview.has_captcha) {
+      elements.btnMappingFillSubmit.title = "Dealer uses human verification: choose Fill Only (Review in Browser) and submit after solving.";
+    } else if (missingReq.length > 0) {
+      elements.btnMappingFillSubmit.title = `Add required ${missingReq.join(", ")} above first.`;
+    } else {
+      elements.btnMappingFillSubmit.title = "Open in Chrome, fill all mapped fields, and click Submit automatically.";
+    }
   }
 
   async function openMappingModal() {
@@ -945,7 +953,8 @@
     elements.mappingDesc.textContent = "Inspecting detected form boxes and character limits...";
     elements.mappingPhoneBox.hidden = true;
     elements.mappingTable.textContent = "";
-    elements.btnMappingApproveFill.disabled = true;
+    elements.btnMappingFillOnly.disabled = true;
+    elements.btnMappingFillSubmit.disabled = true;
     elements.mainWorkspace.setAttribute("inert", "");
     elements.mappingDialog.showModal();
     try {
@@ -958,7 +967,8 @@
       }
     } catch (err) {
       elements.mappingDesc.textContent = err.message || "Form check failed.";
-      elements.btnMappingApproveFill.disabled = false;
+      elements.btnMappingFillOnly.disabled = false;
+      elements.btnMappingFillSubmit.disabled = true;
     }
   }
 
@@ -1068,30 +1078,36 @@
       }
     });
 
-    async function fillCurrentDraftInBrowser() {
+    async function fillCurrentDraftInBrowser(submitAfterFill) {
       await saveCurrentIfDirty();
-      elements.btnFillForm.disabled = true;
-      elements.btnFillForm.textContent = "Opening & Filling...";
+      elements.btnApprove.disabled = true;
+      elements.btnApprove.textContent = submitAfterFill ? "Filling & Submitting..." : "Opening & Filling...";
       try {
         const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
         const res = await apiRequest("/api/form/fill", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ index: state.selectedIndex, form_url: formHref }),
+          body: JSON.stringify({ index: state.selectedIndex, form_url: formHref, submit: Boolean(submitAfterFill) }),
         });
-        pulseConfirm(elements.btnFillForm);
-        showStatus(elements.globalStatus, res.message, res.has_captcha ? "info" : "success");
+        if (res.draft) {
+          state.drafts[state.selectedIndex] = res.draft;
+        }
+        renderSidebar();
+        renderEditor();
+        pulseConfirm(elements.btnApprove);
+        showStatus(elements.globalStatus, res.message, res.submitted ? "success" : res.has_captcha ? "info" : "success");
       } catch (err) {
         showStatus(elements.globalStatus, err.message, "error");
       } finally {
-        elements.btnFillForm.disabled = false;
-        elements.btnFillForm.textContent = "Fill Contact Form in Browser";
+        const current = state.drafts[state.selectedIndex];
+        const isSent = Boolean(current && current.status === "sent");
+        elements.btnApprove.disabled = isSent;
+        elements.btnApprove.textContent = isSent ? "Sent" : "Verify & Fill Form";
       }
     }
 
-    elements.btnFillForm.addEventListener("click", openMappingModal);
-
     elements.btnInspectAllForms.addEventListener("click", function () {
+      toggleMoreMenu(false);
       inspectAllFormsInBackground(true);
     });
 
@@ -1131,10 +1147,16 @@
       }
     });
 
-    elements.btnMappingApproveFill.addEventListener("click", async function () {
+    elements.btnMappingFillOnly.addEventListener("click", async function () {
       closeMappingModal();
       await saveDraftToServer({ approved: true, status: "draft" });
-      await fillCurrentDraftInBrowser();
+      await fillCurrentDraftInBrowser(false);
+    });
+
+    elements.btnMappingFillSubmit.addEventListener("click", async function () {
+      closeMappingModal();
+      await saveDraftToServer({ approved: true, status: "draft" });
+      await fillCurrentDraftInBrowser(true);
     });
 
     elements.btnToggleSetup.addEventListener("click", function () {

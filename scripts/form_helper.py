@@ -61,20 +61,25 @@ class _FormExtractor(HTMLParser):
         self.form_index = -1
         self.forms: list[dict[str, Any]] = []
         self.labels_by_for: dict[str, str] = {}
+        self.cross_origin_iframes = 0
         self._active_label_for: str | None = None
         self._active_label_chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        t = tag.lower()
-        if t == "label":
+        attr_map = {attr_key.lower(): (attr_val or "") for attr_key, attr_val in attrs}
+        tag_lower = tag.lower()
+        if tag_lower == "label":
             self._active_label_for = attr_map.get("for", "").strip()
             self._active_label_chunks = []
-        elif t == "form":
+        elif tag_lower == "iframe":
+            src_lower = attr_map.get("src", "").strip().lower()
+            if src_lower.startswith("http") and not any(tok in src_lower for tok in ("recaptcha", "hcaptcha", "turnstile", "googletagmanager", "doubleclick", "youtube")):
+                self.cross_origin_iframes += 1
+        elif tag_lower == "form":
             self.in_form = True
             self.form_index += 1
             self.forms.append({"action": attr_map.get("action", ""), "fields": []})
-        elif self.in_form and t in ("input", "textarea", "select"):
+        elif self.in_form and tag_lower in ("input", "textarea", "select"):
             placeholder = attr_map.get("placeholder", "").strip()
             style_lower = attr_map.get("style", "").replace(" ", "").lower()
             hidden_style = (
@@ -86,12 +91,13 @@ class _FormExtractor(HTMLParser):
             )
             self.forms[self.form_index]["fields"].append(
                 {
-                    "tag": t,
-                    "type": attr_map.get("type", "textarea" if t == "textarea" else "select" if t == "select" else "text").lower(),
+                    "tag": tag_lower,
+                    "type": attr_map.get("type", "textarea" if tag_lower == "textarea" else "select" if tag_lower == "select" else "text").lower(),
                     "name": attr_map.get("name", "").strip(),
                     "id": attr_map.get("id", "").strip(),
                     "placeholder": placeholder,
                     "aria_label": attr_map.get("aria-label", "").strip(),
+                    "autocomplete": attr_map.get("autocomplete", "").strip().lower(),
                     "required": (
                         "required" in attr_map
                         or attr_map.get("aria-required", "").lower() == "true"
@@ -132,12 +138,26 @@ def _is_honeypot_or_ignored(field: dict[str, Any]) -> bool:
     return "friend" in ident or "search" in ident
 
 
+AUTOCOMPLETE_ROLE_MAP: dict[str, tuple[str, str]] = {
+    "given-name": ("first_name", "First Name"),
+    "fname": ("first_name", "First Name"),
+    "family-name": ("last_name", "Last Name"),
+    "lname": ("last_name", "Last Name"),
+    "email": ("email", "Email"),
+    "postal-code": ("zip", "ZIP Code"),
+    "tel": ("phone", "Phone"),
+    "tel-national": ("phone", "Phone"),
+    "name": ("full_name", "Full Name"),
+}
+
+
 def _map_field_role(field: dict[str, Any], label_text: str) -> tuple[str, str]:
     """Return `(role, friendly_label)` for an HTML form field."""
     combined = f"{field.get('name', '')} {field.get('id', '')} {field.get('placeholder', '')} {field.get('aria_label', '')} {label_text}".lower()
+    autocomplete = str(field.get("autocomplete", "")).strip().lower()
     ftype = field.get("type", "text")
     tag = field.get("tag", "input")
-    if tag == "textarea" or any(k in combined for k in ("comment", "message", "question", "note", "inquiry")):
+    if tag == "textarea" or any(tok in combined for tok in ("comment", "message", "question", "note", "inquiry")):
         return "message", label_text or field.get("placeholder") or "Comments / Message"
     if ftype == "checkbox":
         return "checkbox", label_text or field.get("name") or "Consent / Check"
@@ -147,17 +167,21 @@ def _map_field_role(field: dict[str, Any], label_text: str) -> tuple[str, str]:
         if "department" in combined or "formtype" in combined:
             return "department", label_text or "Department"
         return "other", label_text or field.get("name") or "Select Option"
+    for auto_tok in autocomplete.split():
+        if auto_tok in AUTOCOMPLETE_ROLE_MAP:
+            mapped_role, mapped_label = AUTOCOMPLETE_ROLE_MAP[auto_tok]
+            return mapped_role, label_text or mapped_label
     if "first" in combined:
         return "first_name", label_text or "First Name"
     if "last" in combined:
         return "last_name", label_text or "Last Name"
     if (ftype == "email" or "email" in combined) and "name" not in combined:
         return "email", label_text or "Email"
-    if any(k in combined for k in ("zip", "postal")):
+    if any(tok in combined for tok in ("zip", "postal")):
         return "zip", label_text or "ZIP Code"
-    if ftype == "tel" or any(k in combined for k in ("phone", "mobile", "cell")):
+    if ftype == "tel" or any(tok in combined for tok in ("phone", "mobile", "cell")):
         return "phone", label_text or "Phone"
-    if any(k in combined for k in ("full name", "your name", "contact name", "customer name", "name")) and "user" not in combined:
+    if any(tok in combined for tok in ("full name", "your name", "contact name", "customer name", "name")) and "user" not in combined:
         return "full_name", label_text or field.get("placeholder") or "Full Name"
     if "vin" in combined:
         return "vin", label_text or "VIN"
@@ -288,7 +312,13 @@ def _make_box_hint(field: dict[str, Any], label_text: str, role: str) -> str:
     return lbl
 
 
-def _build_inspect_summary(rows: list[dict[str, Any]], has_captcha: bool, form_url: str, dynamic: bool = False) -> dict[str, Any]:
+def _build_inspect_summary(
+    rows: list[dict[str, Any]],
+    has_captcha: bool,
+    form_url: str,
+    dynamic: bool = False,
+    cross_origin_frames: int = 0,
+) -> dict[str, Any]:
     missing_req = [row["label"].replace("*", "").strip() for row in rows if row.get("missing_required")]
     adjusted_notes = [
         f"{row['label'].replace('*', '').strip()} ({row['raw_char_count']} -> {row['char_count']} / {row['max_length']} chars)"
@@ -297,23 +327,27 @@ def _build_inspect_summary(rows: list[dict[str, Any]], has_captcha: bool, form_u
     ]
     over_limit = [row["label"].replace("*", "").strip() for row in rows if row.get("over_limit")]
     if dynamic:
-        badge = "Form Detected (Browser Page)"
-        note = "This dealer loads its form in your browser. Fill or adjust the previewed Contact Info above before opening."
+        badge = "Embedded Frame Form" if cross_origin_frames > 0 else "Form Detected (Browser Page)"
+        if cross_origin_frames > 0:
+            note = "This dealer embeds a protected third-party widget frame. Click Fill Only (Review in Browser) to open it in Chrome and finish filling."
+        else:
+            note = "This dealer loads its form in your browser. Adjust Contact Info if needed before opening."
     else:
         badge = f"Form Detected ({len(rows)} boxes)"
         if missing_req:
             note = f"Required on this form: {', '.join(missing_req)}. Add above before filling."
         elif has_captcha:
-            note = "Human verification check detected: browser auto-fill will fill all mapped boxes and pause for you to confirm."
+            note = "Human verification check detected: choose Fill Only (Review in Browser) to pre-fill all mapped boxes, solve the check, and submit."
         elif adjusted_notes:
             note = f"Auto-condensed to fit dealer character limit: {'; '.join(adjusted_notes)}."
         else:
-            note = "All mapped boxes above fit site limits and are ready to verify and fill in your browser."
+            note = "All mapped boxes above fit site limits. Choose Fill Only to review in Chrome, or Fill & Submit to submit now."
     return {
         "status": "dynamic_form" if dynamic else "form_detected",
         "badge": badge,
         "form_url": form_url,
         "has_captcha": has_captcha,
+        "cross_origin_frames": cross_origin_frames,
         "note": note,
         "fields": rows,
         "missing_required_fields": missing_req,
@@ -369,7 +403,13 @@ def parse_html_form_fields(html_text: str, page_url: str, draft: dict[str, Any],
                     "over_limit": False,
                 }
             )
-        return _build_inspect_summary(preview_rows, has_captcha, discovered_contact or page_url, dynamic=True)
+        return _build_inspect_summary(
+            preview_rows,
+            has_captcha,
+            discovered_contact or page_url,
+            dynamic=True,
+            cross_origin_frames=parser.cross_origin_iframes,
+        )
 
     rows = _build_role_rows_from_raw(
         [{**f, "label": parser.labels_by_for.get(f["id"], "")} for f in best_fields],
@@ -542,21 +582,22 @@ class _CdpConnection:
 
 
 def _reveal_dealer_form_modals(cdp: _CdpConnection) -> None:
-    """Click progressive CTA and department modal buttons so hidden contact inputs render visibly."""
+    """Click progressive CTA, tab, and department modal buttons so hidden contact inputs render visibly."""
     for regex_src in (
-        "^(send us a message|confirm availability|check availability|get quote|get e-?price|message us|email us)$",
-        "^(sales|internet sales|new car sales)$",
+        "^(send us a message|confirm availability|check availability|get quote|get e-?price|e-?price|message us|email us|inquire|request info|contact sales|contact us)$",
+        "^(sales|internet sales|new car sales|general inquiry)$",
     ):
         probe = cdp.eval(_collect_inputs_script())
         if isinstance(probe, dict) and probe.get("hasFormInputs"):
             return
         coords = cdp.eval(f"""(() => {{
   const rx = new RegExp({json.dumps(regex_src)}, "i");
-  const candidates = Array.from(document.querySelectorAll("a, button"));
+  const candidates = Array.from(document.querySelectorAll("a, button, [role='tab'], [role='button']"));
   const target = candidates.find(el => {{
     const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
+    const cs = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
-    return rect.width > 12 && rect.height > 12 && rx.test(text);
+    return rect.width > 12 && rect.height > 12 && cs.visibility !== "hidden" && cs.display !== "none" && rx.test(text);
   }});
   if (!target) return null;
   target.scrollIntoView({{ block: "center" }});
@@ -572,6 +613,7 @@ def _collect_inputs_script() -> str:
     return f"""(() => {{
   const honeypots = {json.dumps(list(HONEYPOT_TOKENS))};
   const out = [];
+  let crossOriginFrames = 0;
   const walk = (root) => {{
     for (const el of root.querySelectorAll("input, textarea, select")) {{
       const ftype = (el.type || (el.tagName === "TEXTAREA" ? "textarea" : el.tagName === "SELECT" ? "select" : "text")).toLowerCase();
@@ -587,6 +629,10 @@ def _collect_inputs_script() -> str:
         const lbl = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`) || document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
         if (lbl) labelText = (lbl.textContent || "").trim();
       }}
+      if (!labelText) {{
+        const wrapLbl = el.closest("label") || (el.parentElement ? el.parentElement.querySelector("label") : null);
+        if (wrapLbl) labelText = (wrapLbl.textContent || "").replace(/\\s+/g, " ").trim();
+      }}
       const attrMax = parseInt(el.getAttribute("data-val-length-max") || el.getAttribute("ng-maxlength") || "0", 10) || 0;
       const rawMax = el.maxLength && el.maxLength > 0 && el.maxLength < 100000 ? el.maxLength : attrMax;
       out.push({{
@@ -596,6 +642,7 @@ def _collect_inputs_script() -> str:
         id: el.id || "",
         placeholder: el.placeholder || "",
         aria_label: el.getAttribute("aria-label") || "",
+        autocomplete: (el.getAttribute("autocomplete") || "").toLowerCase(),
         label: labelText,
         max_length: rawMax,
         required: Boolean(el.required || el.getAttribute("aria-required") === "true" || (el.placeholder || "").includes("*") || labelText.includes("*")),
@@ -608,17 +655,20 @@ def _collect_inputs_script() -> str:
       try {{
         if (frame.contentDocument) walk(frame.contentDocument);
       }} catch (_err) {{
-        /* Cross-origin frame skipped intentionally */
+        const fsrc = (frame.getAttribute("src") || "").toLowerCase();
+        if (fsrc.startsWith("http") && !/recaptcha|hcaptcha|turnstile|googletagmanager|doubleclick|youtube/i.test(fsrc)) {{
+          crossOriginFrames += 1;
+        }}
       }}
     }}
   }};
   walk(document);
   const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
   const hasFormInputs = out.some(item => {{
-    const text = `${{item.name}} ${{item.id}} ${{item.placeholder}} ${{item.aria_label}} ${{item.label}}`.toLowerCase();
-    return item.type === "email" || item.tag === "textarea" || text.includes("first") || text.includes("comment") || text.includes("message");
+    const text = `${{item.name}} ${{item.id}} ${{item.placeholder}} ${{item.aria_label}} ${{item.autocomplete}} ${{item.label}}`.toLowerCase();
+    return item.type === "email" || item.tag === "textarea" || text.includes("first") || text.includes("comment") || text.includes("message") || text.includes("given-name");
   }});
-  return {{ fields: out, hasCaptcha, hasFormInputs }};
+  return {{ fields: out, hasCaptcha, hasFormInputs, crossOriginFrames }};
 }})()"""
 
 
@@ -639,12 +689,31 @@ def find_chromium_executable() -> str | None:
     return shutil.which("msedge") or shutil.which("google-chrome") or shutil.which("chromium")
 
 
+def _wait_for_cdp_ws_url(port: int, attempts: int = 25) -> str:
+    """Poll Chrome's local debugging JSON endpoint until a page WebSocket URL is available."""
+    for _ in range(attempts):
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+            conn.request("GET", "/json")
+            res = conn.getresponse()
+            if res.status == 200:
+                tabs = json.loads(res.read().decode("utf-8"))
+                page_tab = next((tab for tab in tabs if tab.get("type") == "page" and tab.get("webSocketDebuggerUrl")), None)
+                if page_tab:
+                    return str(page_tab["webSocketDebuggerUrl"])
+        except (OSError, http.client.HTTPException, ValueError):
+            time.sleep(0.2)
+            continue
+        time.sleep(0.2)
+    return ""
+
+
 @lru_cache(maxsize=64)
-def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, Any], ...], bool]:
+def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, Any], ...], bool, int]:
     """Use headless Chromium briefly to detect JS/modal-rendered contact form fields."""
     browser_exe = find_chromium_executable()
     if not browser_exe or not target_url.startswith("https://"):
-        return (), False
+        return (), False, 0
     port = _reserve_free_port()
     prof_dir = Path(tempfile.mkdtemp(prefix="carfinder_probe_"))
     proc = subprocess.Popen(
@@ -662,29 +731,15 @@ def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, A
         stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
-    ws_url = ""
     try:
-        for _ in range(25):
-            try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
-                conn.request("GET", "/json")
-                res = conn.getresponse()
-                if res.status == 200:
-                    tabs = json.loads(res.read().decode("utf-8"))
-                    page_tab = next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
-                    if page_tab:
-                        ws_url = str(page_tab["webSocketDebuggerUrl"])
-                        break
-            except (OSError, http.client.HTTPException, ValueError):
-                ws_url = ""
-            time.sleep(0.2)
+        ws_url = _wait_for_cdp_ws_url(port, attempts=25)
         if not ws_url:
-            return (), False
+            return (), False, 0
         cdp = _CdpConnection(ws_url)
         try:
             cta_probe = (
-                "Boolean(Array.from(document.querySelectorAll('a,button')).find(el => "
-                "/^(send us a message|confirm availability|check availability|get quote|get e-?price|message us|email us)$/i"
+                "Boolean(Array.from(document.querySelectorAll('a,button,[role=tab],[role=button]')).find(el => "
+                "/^(send us a message|confirm availability|check availability|get quote|get e-?price|e-?price|message us|email us|inquire|request info|contact sales|contact us)$/i"
                 ".test((el.textContent||'').replace(/\\s+/g,' ').trim()) && el.getBoundingClientRect().width > 12))"
             )
             for _ in range(20):
@@ -696,16 +751,16 @@ def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, A
                 time.sleep(0.25)
             _reveal_dealer_form_modals(cdp)
             final_probe = cdp.eval(_collect_inputs_script())
-            if isinstance(final_probe, dict) and final_probe.get("fields"):
-                frozen = tuple(tuple(sorted(field.items())) for field in final_probe["fields"])
-                return frozen, bool(final_probe.get("hasCaptcha", False))
+            if isinstance(final_probe, dict):
+                frozen = tuple(tuple(sorted(field.items())) for field in final_probe.get("fields", []))
+                return frozen, bool(final_probe.get("hasCaptcha", False)), int(final_probe.get("crossOriginFrames", 0))
         finally:
             cdp.close()
     except (OSError, RuntimeError, ValueError):
-        return (), False
+        return (), False, 0
     finally:
         proc.kill()
-    return (), False
+    return (), False, 0
 
 
 def inspect_contact_form(draft: dict[str, Any], contact: dict[str, str]) -> dict[str, Any]:
@@ -733,7 +788,7 @@ def inspect_contact_form(draft: dict[str, Any], contact: dict[str, str]) -> dict
         except (OSError, urllib.error.URLError):
             return parsed
     if parsed["status"] == "dynamic_form":
-        frozen_fields, dyn_captcha = _probe_dynamic_form_via_browser(parsed["form_url"])
+        frozen_fields, dyn_captcha, cross_frames = _probe_dynamic_form_via_browser(parsed["form_url"])
         if frozen_fields:
             raw_fields = [dict(pairs) for pairs in frozen_fields]
             rows = _build_role_rows_from_raw(raw_fields, draft, contact)
@@ -743,7 +798,16 @@ def inspect_contact_form(draft: dict[str, Any], contact: dict[str, str]) -> dict
                     bool(parsed["has_captcha"] or dyn_captcha),
                     parsed["form_url"],
                     dynamic=False,
+                    cross_origin_frames=cross_frames,
                 )
+        if cross_frames > int(parsed.get("cross_origin_frames", 0)):
+            return _build_inspect_summary(
+                parsed["fields"],
+                bool(parsed["has_captcha"] or dyn_captcha),
+                parsed["form_url"],
+                dynamic=True,
+                cross_origin_frames=cross_frames,
+            )
     return parsed
 
 
@@ -799,12 +863,178 @@ def _ws_connect_and_eval(ws_url: str, js_expr: str) -> Any:
         cdp.close()
 
 
-def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str]) -> str:
+_AUTOFILL_BODY_JS = """
+(() => {
+  window.focus();
+  const cfg = __CFG_JSON__;
+  const inputs = [];
+  const collectRoots = (root) => {
+    for (const el of root.querySelectorAll("input, textarea, select")) inputs.push({ el, root });
+    for (const host of root.querySelectorAll("*")) {
+      if (host.shadowRoot) collectRoots(host.shadowRoot);
+    }
+    for (const frame of root.querySelectorAll("iframe")) {
+      try {
+        if (frame.contentDocument) collectRoots(frame.contentDocument);
+      } catch (_err) {
+        /* Ignore cross-origin frame */
+      }
+    }
+  };
+  collectRoots(document);
+
+  const visibleCandidates = inputs.filter(pair => {
+    const el = pair.el;
+    const ftype = (el.type || el.tagName || "").toLowerCase();
+    if (["hidden", "submit", "button", "reset", "image", "file", "checkbox"].includes(ftype)) return false;
+    const rect = el.getBoundingClientRect();
+    const cs = window.getComputedStyle(el);
+    if (rect.width < 4 || rect.height < 4 || rect.right <= 2 || rect.left < -50) return false;
+    if (cs.opacity === "0" || cs.visibility === "hidden" || cs.display === "none") return false;
+    const hay = `${el.name || ""} ${el.id || ""} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""}`.toLowerCase();
+    if (cfg.honeypots.some(tok => hay.includes(tok)) || hay.includes("friend") || hay.includes("search")) return false;
+    return true;
+  });
+
+  const hasSplitName = visibleCandidates.some(pair => {
+    const auto = (pair.el.getAttribute("autocomplete") || "").toLowerCase();
+    const h = `${pair.el.name || ""} ${pair.el.id || ""} ${pair.el.placeholder || ""}`.toLowerCase();
+    return auto.includes("given-name") || auto.includes("family-name") || h.includes("first") || h.includes("last");
+  });
+
+  const pickCompactMessage = (maxLen) => {
+    if (!maxLen || cfg.message.length <= maxLen) return cfg.message;
+    for (const k of ["500", "400", "300", "250"]) {
+      const cand = cfg.message_presets[k] || "";
+      if (cand && cand.length <= maxLen) return cand;
+    }
+    const base = cfg.message_presets["250"] || cfg.message;
+    return base.slice(0, maxLen).trimEnd();
+  };
+
+  const filled = [];
+  const missingRequired = [];
+  const radioSelected = new Set();
+  const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
+  const setNative = (el, val) => {
+    el.focus();
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && desc.set) desc.set.call(el, val);
+    else el.value = val;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new Event("blur", { bubbles: true }));
+  };
+
+  for (const pair of visibleCandidates) {
+    const el = pair.el;
+    const root = pair.root;
+    const ftype = (el.type || "").toLowerCase();
+    let lbl = "";
+    if (el.id) {
+      const l = root.querySelector(`label[for="${CSS.escape(el.id)}"]`) || document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (l) lbl = l.textContent || "";
+    }
+    if (!lbl) {
+      const wrapLbl = el.closest("label") || (el.parentElement ? el.parentElement.querySelector("label") : null);
+      if (wrapLbl) lbl = (wrapLbl.textContent || "").replace(/\\s+/g, " ").trim();
+    }
+    const autoAttr = (el.getAttribute("autocomplete") || "").toLowerCase();
+    const autoTokens = new Set(autoAttr.split(/\\s+/).filter(Boolean));
+    const hay = `${el.name || ""} ${el.id || ""} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""} ${lbl}`.toLowerCase();
+    const attrMax = parseInt(el.getAttribute("data-val-length-max") || el.getAttribute("ng-maxlength") || "0", 10) || 0;
+    const maxLen = el.maxLength && el.maxLength > 0 && el.maxLength < 100000 ? el.maxLength : attrMax;
+    const isReq = Boolean(el.required || el.getAttribute("aria-required") === "true" || (el.placeholder || "").includes("*") || lbl.includes("*"));
+
+    if (ftype === "radio") {
+      const groupKey = el.name || "preferred_contact";
+      if (!radioSelected.has(groupKey) && hay.includes("preferred") && hay.includes("contact")) {
+        const radioChoice = `${el.value || ""} ${lbl}`.toLowerCase();
+        if (radioChoice.includes("email")) {
+          el.click();
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          radioSelected.add(groupKey);
+          filled.push({ label: "Preferred Contact", name: groupKey, role: "preferred_contact", value: "Email", char_count: 5, max_length: 0 });
+        }
+      }
+      continue;
+    }
+
+    if (el.tagName === "SELECT") {
+      if (hay.includes("preferred") && hay.includes("contact")) {
+        const opt = Array.from(el.options).find(o => /email/i.test(o.text) || /email/i.test(o.value));
+        if (opt) {
+          setNative(el, opt.value);
+          filled.push({ label: lbl.trim() || "Preferred Contact", name: el.name || el.id, role: "preferred_contact", value: opt.text.trim(), char_count: opt.text.trim().length, max_length: 0 });
+        }
+      } else if (hay.includes("department") || hay.includes("formtype")) {
+        const opt = Array.from(el.options).find(o => /^sales$/i.test(o.text.trim()) || /sales/i.test(o.text));
+        if (opt) {
+          setNative(el, opt.value);
+          filled.push({ label: lbl.trim() || "Department", name: el.name || el.id, role: "department", value: opt.text.trim(), char_count: opt.text.trim().length, max_length: 0 });
+        }
+      }
+      continue;
+    }
+
+    let val = "";
+    let role = "";
+    let roleKey = "";
+    if (el.tagName === "TEXTAREA" || /comment|message|question|note|inquiry/.test(hay)) {
+      val = pickCompactMessage(maxLen); role = "Comments / Message"; roleKey = "message";
+    } else if (autoTokens.has("given-name") || autoTokens.has("fname") || hay.includes("first")) {
+      val = cfg.first_name; role = "First Name"; roleKey = "first_name";
+    } else if (autoTokens.has("family-name") || autoTokens.has("lname") || hay.includes("last")) {
+      val = cfg.last_name; role = "Last Name"; roleKey = "last_name";
+    } else if (autoTokens.has("email") || ((ftype === "email" || hay.includes("email")) && !hay.includes("name"))) {
+      val = cfg.email; role = "Email"; roleKey = "email";
+    } else if (autoTokens.has("postal-code") || /zip|postal/.test(hay)) {
+      val = cfg.zip; role = "ZIP Code"; roleKey = "zip";
+    } else if (autoTokens.has("tel") || autoTokens.has("tel-national") || ftype === "tel" || /phone|mobile|cell/.test(hay)) {
+      val = cfg.phone; role = "Phone"; roleKey = "phone";
+    } else if ((autoTokens.has("name") || /full name|your name|contact name|customer name|\\bname\\b/.test(hay)) && !hay.includes("user") && !hasSplitName) {
+      val = cfg.full_name; role = "Full Name"; roleKey = "full_name";
+    } else if (hay.includes("vin")) {
+      val = cfg.vin; role = "VIN"; roleKey = "vin";
+    } else if (hay.includes("stock")) {
+      val = cfg.stock_number; role = "Stock #"; roleKey = "stock_number";
+    } else if (hay.includes("subject")) {
+      val = cfg.subject; role = "Subject"; roleKey = "subject";
+    }
+
+    if (role && val) {
+      const safeVal = maxLen > 0 && val.length > maxLen ? val.slice(0, maxLen) : val;
+      setNative(el, safeVal);
+      filled.push({
+        label: lbl.trim() || el.placeholder || role,
+        name: el.name || el.id || roleKey,
+        role: roleKey,
+        value: safeVal,
+        char_count: safeVal.length,
+        max_length: maxLen,
+      });
+    } else if (role && isReq && !val) {
+      missingRequired.push(lbl.trim() || role);
+    }
+  }
+  return { count: visibleCandidates.length, filled, missingRequired, hasCaptcha };
+})()
+"""
+
+
+def _build_compact_presets(draft: dict[str, Any], contact: dict[str, str]) -> tuple[str, dict[str, str]]:
+    """Build length-tiered message presets once for pre-fill and post-fill compaction."""
     raw_msg = str(draft.get("body", "")).strip()
-    compact_500, _ = compact_message_for_limit(raw_msg, draft, 500, contact)
-    compact_400, _ = compact_message_for_limit(raw_msg, draft, 400, contact)
-    compact_300, _ = compact_message_for_limit(raw_msg, draft, 300, contact)
-    compact_250, _ = compact_message_for_limit(raw_msg, draft, 250, contact)
+    presets: dict[str, str] = {}
+    for limit_chars in (500, 400, 300, 250):
+        compacted, _ = compact_message_for_limit(raw_msg, draft, limit_chars, contact)
+        presets[str(limit_chars)] = compacted
+    return raw_msg, presets
+
+
+def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str]) -> str:
+    raw_msg, presets = _build_compact_presets(draft, contact)
     payload = {
         "first_name": str(contact.get("first_name", "")).strip(),
         "last_name": str(contact.get("last_name", "")).strip(),
@@ -816,176 +1046,127 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
         "stock_number": str(draft.get("stock_number", "")).strip(),
         "subject": str(draft.get("subject", "")).strip(),
         "message": raw_msg,
-        "message_presets": {
-            "500": compact_500,
-            "400": compact_400,
-            "300": compact_300,
-            "250": compact_250,
-        },
+        "message_presets": presets,
         "honeypots": list(HONEYPOT_TOKENS),
     }
-    data_json = json.dumps(payload)
-    return f"""
-(() => {{
-  window.focus();
-  const cfg = {data_json};
-  const inputs = [];
-  const collectRoots = (root) => {{
-    for (const el of root.querySelectorAll("input, textarea, select")) inputs.push({{ el, root }});
-    for (const host of root.querySelectorAll("*")) {{
-      if (host.shadowRoot) collectRoots(host.shadowRoot);
-    }}
-    for (const frame of root.querySelectorAll("iframe")) {{
-      try {{
-        if (frame.contentDocument) collectRoots(frame.contentDocument);
-      }} catch (_err) {{
-        /* Ignore cross-origin frame */
+    return _AUTOFILL_BODY_JS.replace("__CFG_JSON__", json.dumps(payload))
+
+
+def _build_post_fill_validation_script(compact_300: str, compact_250: str) -> str:
+    payload = json.dumps({"compact_300": compact_300, "compact_250": compact_250})
+    return f"""(() => {{
+  const cfg = {payload};
+  const formRoot = Array.from(document.querySelectorAll("form")).find(f => f.querySelector("textarea, input[type='email']")) || document;
+  const errRx = /character limit|too long|exceed|invalid|required|please enter|must be|maximum/i;
+  const findErrors = () => {{
+    const msgs = [];
+    for (const el of formRoot.querySelectorAll("input, textarea, select")) {{
+      if (typeof el.checkValidity === "function" && !el.checkValidity() && el.validationMessage) {{
+        msgs.push(el.validationMessage);
+      }}
+      if (el.getAttribute("aria-invalid") === "true") {{
+        msgs.push((el.placeholder || el.name || el.id || "Field") + " invalid");
       }}
     }}
-  }};
-  collectRoots(document);
-
-  const visibleCandidates = inputs.filter(pair => {{
-    const el = pair.el;
-    const ftype = (el.type || el.tagName || "").toLowerCase();
-    if (["hidden", "submit", "button", "reset", "image", "file", "checkbox", "radio"].includes(ftype)) return false;
-    const rect = el.getBoundingClientRect();
-    const cs = window.getComputedStyle(el);
-    if (rect.width < 4 || rect.height < 4 || rect.right <= 2 || rect.left < -50) return false;
-    if (cs.opacity === "0" || cs.visibility === "hidden" || cs.display === "none") return false;
-    const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}} ${{el.getAttribute("aria-label") || ""}}`.toLowerCase();
-    if (cfg.honeypots.some(tok => hay.includes(tok)) || hay.includes("friend") || hay.includes("search")) return false;
-    return true;
-  }});
-
-  const hasSplitName = visibleCandidates.some(pair => {{
-    const h = `${{pair.el.name || ""}} ${{pair.el.id || ""}} ${{pair.el.placeholder || ""}}`.toLowerCase();
-    return h.includes("first") || h.includes("last");
-  }});
-
-  const pickCompactMessage = (maxLen) => {{
-    if (!maxLen || cfg.message.length <= maxLen) return cfg.message;
-    for (const k of ["500", "400", "300", "250"]) {{
-      const cand = cfg.message_presets[k] || "";
-      if (cand && cand.length <= maxLen) return cand;
+    for (const errEl of formRoot.querySelectorAll(".field-validation-error, .invalid-feedback, .error-message, [role='alert']")) {{
+      const rect = errEl.getBoundingClientRect();
+      const text = (errEl.textContent || "").replace(/\\s+/g, " ").trim();
+      if (rect.width > 0 && rect.height > 0 && errRx.test(text)) msgs.push(text);
     }}
-    const base = cfg.message_presets["250"] || cfg.message;
-    return base.slice(0, maxLen).trimEnd();
+    return Array.from(new Set(msgs));
   }};
 
-  const filled = [];
-  const missingRequired = [];
-  const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
-  const setNative = (el, val) => {{
-    el.focus();
-    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, "value");
-    if (desc && desc.set) desc.set.call(el, val);
-    else el.value = val;
-    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
-    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
-    el.dispatchEvent(new Event("blur", {{ bubbles: true }}));
-  }};
-
-  for (const pair of visibleCandidates) {{
-    const el = pair.el;
-    const root = pair.root;
-    const ftype = (el.type || "").toLowerCase();
-    let lbl = "";
-    if (el.id) {{
-      const l = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`) || document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
-      if (l) lbl = l.textContent || "";
-    }}
-    const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}} ${{el.getAttribute("aria-label") || ""}} ${{lbl}}`.toLowerCase();
-    const attrMax = parseInt(el.getAttribute("data-val-length-max") || el.getAttribute("ng-maxlength") || "0", 10) || 0;
-    const maxLen = el.maxLength && el.maxLength > 0 && el.maxLength < 100000 ? el.maxLength : attrMax;
-    const isReq = Boolean(el.required || el.getAttribute("aria-required") === "true" || (el.placeholder || "").includes("*") || lbl.includes("*"));
-
-    if (el.tagName === "SELECT") {{
-      if (hay.includes("preferred") && hay.includes("contact")) {{
-        const opt = Array.from(el.options).find(o => /email/i.test(o.text) || /email/i.test(o.value));
-        if (opt) {{
-          setNative(el, opt.value);
-          filled.push({{ label: lbl.trim() || "Preferred Contact", name: el.name || el.id, role: "preferred_contact", value: opt.text.trim(), char_count: opt.text.trim().length, max_length: 0 }});
-        }}
-      }} else if (hay.includes("department") || hay.includes("formtype")) {{
-        const opt = Array.from(el.options).find(o => /^sales$/i.test(o.text.trim()) || /sales/i.test(o.text));
-        if (opt) {{
-          setNative(el, opt.value);
-          filled.push({{ label: lbl.trim() || "Department", name: el.name || el.id, role: "department", value: opt.text.trim(), char_count: opt.text.trim().length, max_length: 0 }});
-        }}
+  let errors = findErrors();
+  let adjusted = false;
+  if (errors.some(m => /character limit|too long|exceed|max/i.test(m))) {{
+    for (const ta of formRoot.querySelectorAll("textarea")) {{
+      const rect = ta.getBoundingClientRect();
+      if (rect.width <= 4 || rect.height <= 4) continue;
+      const nextText = ta.value.length > 300 ? cfg.compact_300 : cfg.compact_250;
+      if (nextText && nextText.length < ta.value.length) {{
+        ta.value = nextText;
+        ta.dispatchEvent(new Event("input", {{ bubbles: true }}));
+        ta.dispatchEvent(new Event("change", {{ bubbles: true }}));
+        ta.dispatchEvent(new Event("blur", {{ bubbles: true }}));
+        adjusted = true;
       }}
-      continue;
     }}
-
-    let val = "";
-    let role = "";
-    let roleKey = "";
-    if (el.tagName === "TEXTAREA" || /comment|message|question|note|inquiry/.test(hay)) {{
-      val = pickCompactMessage(maxLen); role = "Comments / Message"; roleKey = "message";
-    }} else if (hay.includes("first")) {{
-      val = cfg.first_name; role = "First Name"; roleKey = "first_name";
-    }} else if (hay.includes("last")) {{
-      val = cfg.last_name; role = "Last Name"; roleKey = "last_name";
-    }} else if ((ftype === "email" || hay.includes("email")) && !hay.includes("name")) {{
-      val = cfg.email; role = "Email"; roleKey = "email";
-    }} else if (/zip|postal/.test(hay)) {{
-      val = cfg.zip; role = "ZIP Code"; roleKey = "zip";
-    }} else if (ftype === "tel" || /phone|mobile|cell/.test(hay)) {{
-      val = cfg.phone; role = "Phone"; roleKey = "phone";
-    }} else if (/full name|your name|contact name|customer name|\\bname\\b/.test(hay) && !hay.includes("user") && !hasSplitName) {{
-      val = cfg.full_name; role = "Full Name"; roleKey = "full_name";
-    }} else if (hay.includes("vin")) {{
-      val = cfg.vin; role = "VIN"; roleKey = "vin";
-    }} else if (hay.includes("stock")) {{
-      val = cfg.stock_number; role = "Stock #"; roleKey = "stock_number";
-    }} else if (hay.includes("subject")) {{
-      val = cfg.subject; role = "Subject"; roleKey = "subject";
-    }}
-
-    if (role && val) {{
-      const safeVal = maxLen > 0 && val.length > maxLen ? val.slice(0, maxLen) : val;
-      setNative(el, safeVal);
-      filled.push({{
-        label: lbl.trim() || el.placeholder || role,
-        name: el.name || el.id || roleKey,
-        role: roleKey,
-        value: safeVal,
-        char_count: safeVal.length,
-        max_length: maxLen,
-      }});
-    }} else if (role && isReq && !val) {{
-      missingRequired.push(lbl.trim() || role);
-    }}
+    errors = findErrors();
   }}
-  return {{ count: visibleCandidates.length, filled, missingRequired, hasCaptcha }};
-}})()
-"""
+  return {{ errors, adjusted }};
+}})()"""
 
 
-def fill_contact_form_in_browser(
-    target_url: str,
+def _build_submit_button_coords_script() -> str:
+    return """(() => {
+  const rx = /^(submit|send|send message|send request|request quote|get quote|get e-?price|confirm availability|submit inquiry)$/i;
+  const activeForm = Array.from(document.querySelectorAll("form")).find(f => f.querySelector("textarea, input[type='email']"));
+  const root = activeForm || document;
+  const candidates = Array.from(root.querySelectorAll("button[type='submit'], input[type='submit'], button"));
+  const target = candidates.find(el => {
+    if (el.disabled) return false;
+    const cs = window.getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 12 || rect.height < 12 || cs.display === "none" || cs.visibility === "hidden") return false;
+    const txt = (el.textContent || el.value || "").replace(/\\s+/g, " ").trim();
+    return el.type === "submit" || rx.test(txt);
+  });
+  if (!target) return null;
+  target.scrollIntoView({ block: "center" });
+  const box = target.getBoundingClientRect();
+  return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
+})()"""
+
+
+def _run_cdp_autofill_loop(
+    ws_url: str,
     draft: dict[str, Any],
     contact: dict[str, str],
-    browser_exe: str | None,
-) -> dict[str, Any]:
-    """Open a full browser window to the dealer contact page and auto-fill visible boxes."""
-    if not target_url.startswith("https://"):
-        raise ValueError("Only https dealer contact pages can be opened.")
-    if not browser_exe:
-        webbrowser.open(target_url)
-        return {
-            "ok": True,
-            "form_url": target_url,
-            "filled_fields": [],
-            "has_captcha": False,
-            "message": "Opened contact page in your default browser.",
-        }
+    submit: bool,
+) -> tuple[dict[str, Any] | None, list[str], bool]:
+    """Wait for form inputs to mount via CDP, pre-fill them, validate limits, and optionally click Submit."""
+    cdp = _CdpConnection(ws_url)
+    script = _build_browser_autofill_script(draft, contact)
+    _, presets = _build_compact_presets(draft, contact)
+    validation_script = _build_post_fill_validation_script(presets["300"], presets["250"])
+    result: dict[str, Any] | None = None
+    validation_errors: list[str] = []
+    submitted = False
+    try:
+        cdp.call("Page.bringToFront")
+        for step in range(25):
+            try:
+                if step in (3, 7, 11, 15):
+                    _reveal_dealer_form_modals(cdp)
+                probe = cdp.eval(script)
+                if isinstance(probe, dict) and probe.get("filled"):
+                    result = probe
+                    time.sleep(0.3)
+                    validation_result = cdp.eval(validation_script)
+                    if isinstance(validation_result, dict):
+                        validation_errors = list(validation_result.get("errors", []))
+                    missing_now = list(result.get("missingRequired", []))
+                    captcha_now = bool(result.get("hasCaptcha", False))
+                    if submit and not captcha_now and not missing_now and not validation_errors:
+                        submit_coords = cdp.eval(_build_submit_button_coords_script())
+                        if isinstance(submit_coords, dict) and submit_coords.get("x") and submit_coords.get("y"):
+                            cdp.click_point(int(submit_coords["x"]), int(submit_coords["y"]))
+                            time.sleep(0.9)
+                            submitted = True
+                    break
+            except (OSError, RuntimeError, ValueError):
+                result = None
+            time.sleep(0.35)
+    finally:
+        cdp.close()
+    return result, validation_errors, submitted
 
+
+def _resolve_browser_ws_url(target_url: str, browser_exe: str) -> str:
+    """Attach to an existing CarFinder Chrome session or launch a new window and return its CDP WebSocket URL."""
     debug_port = _reserve_free_port()
     prof_dir = Path(tempfile.gettempdir()) / "carfinder_form_browser"
     prof_dir.mkdir(parents=True, exist_ok=True)
-    ws_url = ""
 
     active_port_file = prof_dir / "DevToolsActivePort"
     if active_port_file.exists():
@@ -997,78 +1178,73 @@ def fill_contact_form_in_browser(
             if res.status == 200:
                 created = json.loads(res.read().decode("utf-8"))
                 ws_url = str(created.get("webSocketDebuggerUrl", ""))
-                debug_port = existing_port
+                if ws_url:
+                    return ws_url
         except (OSError, ValueError, http.client.HTTPException, IndexError):
             ws_url = ""
 
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    subprocess.Popen(
+        [
+            browser_exe,
+            "--window-size=1280,900",
+            "--remote-allow-origins=*",
+            f"--remote-debugging-port={debug_port}",
+            f"--user-data-dir={prof_dir}",
+            "--no-first-run",
+            "--new-window",
+            target_url,
+        ],
+        **kwargs,
+    )
+    return _wait_for_cdp_ws_url(debug_port, attempts=30)
+
+
+def _empty_fill_response(target_url: str, message: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "form_url": target_url,
+        "filled_fields": [],
+        "missing_required": [],
+        "validation_errors": [],
+        "has_captcha": False,
+        "submitted": False,
+        "message": message,
+    }
+
+
+def fill_contact_form_in_browser(
+    target_url: str,
+    draft: dict[str, Any],
+    contact: dict[str, str],
+    browser_exe: str | None,
+    submit: bool = False,
+) -> dict[str, Any]:
+    """Open a full browser window to the dealer contact page, auto-fill visible boxes, and optionally submit."""
+    if not target_url.startswith("https://"):
+        raise ValueError("Only https dealer contact pages can be opened.")
+    if not browser_exe:
+        webbrowser.open(target_url)
+        return _empty_fill_response(target_url, "Opened contact page in your default browser.")
+
+    ws_url = _resolve_browser_ws_url(target_url, browser_exe)
     if not ws_url:
-        kwargs: dict[str, Any] = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        subprocess.Popen(
-            [
-                browser_exe,
-                "--window-size=1280,900",
-                "--remote-allow-origins=*",
-                f"--remote-debugging-port={debug_port}",
-                f"--user-data-dir={prof_dir}",
-                "--no-first-run",
-                "--new-window",
-                target_url,
-            ],
-            **kwargs,
-        )
+        return _empty_fill_response(target_url, "Opened contact page in your browser (ready for manual review or paste).")
 
-        for _ in range(30):
-            try:
-                conn = http.client.HTTPConnection("127.0.0.1", debug_port, timeout=1.5)
-                conn.request("GET", "/json")
-                res = conn.getresponse()
-                if res.status == 200:
-                    tabs = json.loads(res.read().decode("utf-8"))
-                    page_tab = next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
-                    if page_tab:
-                        ws_url = page_tab["webSocketDebuggerUrl"]
-                        break
-            except (OSError, http.client.HTTPException, ValueError):
-                ws_url = ""
-            time.sleep(0.2)
-
-    if not ws_url:
-        return {
-            "ok": True,
-            "form_url": target_url,
-            "filled_fields": [],
-            "has_captcha": False,
-            "message": "Opened contact page in your browser (ready for manual review or paste).",
-        }
-
-    cdp = _CdpConnection(ws_url)
-    script = _build_browser_autofill_script(draft, contact)
-    result: dict[str, Any] | None = None
-    try:
-        cdp.call("Page.bringToFront")
-        for step in range(25):
-            try:
-                if step in (3, 7, 11, 15):
-                    _reveal_dealer_form_modals(cdp)
-                probe = cdp.eval(script)
-                if isinstance(probe, dict) and probe.get("filled"):
-                    result = probe
-                    break
-            except (OSError, RuntimeError, ValueError):
-                result = None
-            time.sleep(0.35)
-    finally:
-        cdp.close()
-
+    result, validation_errors, submitted = _run_cdp_autofill_loop(ws_url, draft, contact, submit)
     filled_fields = result.get("filled", []) if result else []
     missing_req = result.get("missingRequired", []) if result else []
     has_captcha = bool(result.get("hasCaptcha", False)) if result else False
-    if filled_fields:
+    if submitted:
+        msg = f"Filled {len(filled_fields)} boxes and clicked Submit on the dealer contact form."
+    elif filled_fields:
         msg = f"Filled {len(filled_fields)} boxes on the dealer contact form."
         if missing_req:
             msg += f" Still needed on this form: {', '.join(missing_req)}."
+        elif validation_errors:
+            msg += f" Notice from form: {'; '.join(validation_errors[:2])}."
         elif has_captcha:
             msg += " Complete the human-verification check in the browser window and click Submit."
         else:
@@ -1080,6 +1256,8 @@ def fill_contact_form_in_browser(
         "form_url": target_url,
         "filled_fields": filled_fields,
         "missing_required": missing_req,
+        "validation_errors": validation_errors,
         "has_captcha": has_captcha,
+        "submitted": submitted,
         "message": msg,
     }

@@ -421,6 +421,107 @@ class ScriptTests(unittest.TestCase):
         self.assertTrue(by_role["message"]["adjusted_for_limit"])
         self.assertEqual(parsed["over_limit_fields"], [])
 
+    def test_autocomplete_cross_origin_iframe_and_form_submit_endpoint(self) -> None:
+        draft = {
+            "listing_id": "d_auto",
+            "dealer_name": "Generic Dealer",
+            "vins": ["111AAA111AAA11111"],
+            "buyer_name": "Pat Taylor",
+            "buyer_zip": "98029",
+            "body": "Requesting written OTD quote.",
+        }
+        contact = {
+            "first_name": "Pat",
+            "last_name": "Taylor",
+            "email": "pat@example.com",
+            "phone": "555-0199",
+            "home_zip": "98029",
+        }
+        # Generic form where field names are obfuscated hashes, only HTML5 autocomplete identifies roles.
+        obfuscated_html = """<!doctype html><html><body><form>
+          <input type="text" name="f_01" autocomplete="given-name" required>
+          <input type="text" name="f_02" autocomplete="family-name" required>
+          <input type="text" name="f_03" autocomplete="email" required>
+          <input type="text" name="f_04" autocomplete="tel-national">
+          <input type="text" name="f_05" autocomplete="postal-code">
+          <textarea name="f_06" placeholder="Notes"></textarea>
+        </form></body></html>"""
+        parsed = parse_html_form_fields(obfuscated_html, "https://dealer.example.com/quote", draft, contact)
+        self.assertEqual(
+            [row["role"] for row in parsed["fields"]],
+            ["first_name", "last_name", "email", "phone", "zip", "message"],
+        )
+
+        # Cross-origin widget detection when static HTML only has a third-party iframe.
+        iframe_html = '<html><body><iframe src="https://forms.example-crm.com/embed/123"></iframe></body></html>'
+        parsed_iframe = parse_html_form_fields(iframe_html, "https://dealer.example.com/contact", draft, contact)
+        self.assertEqual(parsed_iframe["status"], "dynamic_form")
+        self.assertEqual(parsed_iframe["cross_origin_frames"], 1)
+        self.assertIn("Embedded Frame", parsed_iframe["badge"])
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            profile_dir = root / "profile"
+            drafts_dir = root / "drafts"
+            profile_dir.mkdir(parents=True)
+            drafts_dir.mkdir(parents=True)
+            (profile_dir / "preferences.toml").write_text('[buyer]\nbuyer_name = "Pat Taylor"\nhome_zip = "98029"\n', encoding="utf-8")
+            save_draft(
+                drafts_dir / "01_dealer.json",
+                {
+                    "listing_id": "d_auto",
+                    "dealer_name": "Generic Dealer",
+                    "dealer_contact_url": "https://dealer.example.com/quote",
+                    "to_email": "",
+                    "subject": "OTD Request",
+                    "body": "Requesting written OTD quote.",
+                    "buyer_name": "Pat Taylor",
+                    "buyer_zip": "98029",
+                    "approved": False,
+                    "status": "draft",
+                },
+            )
+            server, _ = _create_review_server(profile_dir, drafts_dir)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                with patch(
+                    "scripts.mail_manager.fill_contact_form_in_browser",
+                    return_value={"ok": True, "submitted": False, "has_captcha": False, "message": "Filled only."},
+                ) as mock_fill:
+                    req_only = urllib.request.Request(
+                        f"{base}/api/form/fill",
+                        data=json.dumps({"index": 0, "submit": False}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_only, timeout=5) as resp_only:
+                        res_only = json.loads(resp_only.read().decode("utf-8"))
+                self.assertFalse(res_only["submitted"])
+                self.assertEqual(res_only["draft"]["status"], "draft")
+                self.assertFalse(mock_fill.call_args.kwargs["submit"])
+
+                with patch(
+                    "scripts.mail_manager.fill_contact_form_in_browser",
+                    return_value={"ok": True, "submitted": True, "has_captcha": False, "message": "Submitted."},
+                ) as mock_submit:
+                    req_sub = urllib.request.Request(
+                        f"{base}/api/form/fill",
+                        data=json.dumps({"index": 0, "submit": True}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_sub, timeout=5) as resp_sub:
+                        res_sub = json.loads(resp_sub.read().decode("utf-8"))
+                self.assertTrue(res_sub["submitted"])
+                self.assertEqual(res_sub["draft"]["status"], "sent")
+                self.assertTrue(res_sub["draft"]["approved"])
+                self.assertTrue(mock_submit.call_args.kwargs["submit"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

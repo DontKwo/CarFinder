@@ -645,10 +645,23 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     with lock:
                         drafts = load_drafts(drafts_dir)
                         idx = int(body["index"])
-                        _, draft = drafts[idx]
+                        draft_path, draft = drafts[idx]
                         contact = load_contact_profile(profile_dir)
                     target_url = str(body.get("form_url") or resolve_form_url(draft)).strip()
-                    result = fill_contact_form_in_browser(target_url, draft, contact, find_chromium_executable())
+                    want_submit = bool(body.get("submit", False))
+                    result = fill_contact_form_in_browser(
+                        target_url,
+                        draft,
+                        contact,
+                        find_chromium_executable(),
+                        submit=want_submit,
+                    )
+                    if result.get("submitted"):
+                        with lock:
+                            draft["status"] = "sent"
+                            draft["approved"] = True
+                            save_draft(draft_path, draft)
+                    result["draft"] = draft
                     self._send_json(HTTPStatus.OK, result)
                     return
 
