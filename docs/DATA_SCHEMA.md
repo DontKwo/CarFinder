@@ -6,7 +6,7 @@ Each search profile lives in `data/<profile>/` (use `data/personal/` for real se
 
 Buyer constraints, weights, and ownership assumptions.
 
-- `[buyer]`: `profile_name`, `home_city`, `home_state`, `home_zip`, `max_drive_hours`, `max_drive_miles`, `value_of_time_usd_hr`, `travel_cost_per_mile`
+- `[buyer]`: `profile_name`, `buyer_name` (optional sign-off name), `buyer_phone` (optional), `include_phone` (bool, optional), `home_city`, `home_state`, `home_zip`, `max_drive_hours`, `max_drive_miles`, `value_of_time_usd_hr`, `travel_cost_per_mile`
 - `[scope]`: `condition` (`"new"`, `"used"`, `"both"`), `min_year`, `max_year`, `max_mileage`, `max_otd_usd`, `target_otd_usd`, `annual_miles`, `horizon_years`
 - `[financing]`: `mode` (`"cash"`, `"finance"`, `"compare"`), `down_payment_usd`, `apr_credit_union`, `term_months`
 - `[features]`:

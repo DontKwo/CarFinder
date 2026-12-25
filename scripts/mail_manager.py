@@ -5,13 +5,23 @@ import email
 import getpass
 import imaplib
 import json
+import os
 import re
+import shutil
 import smtplib
 import ssl
+import subprocess
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 import webbrowser
 from datetime import UTC, datetime
 from email.message import EmailMessage
+from functools import lru_cache
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +113,29 @@ def append_quote_toml(profile_dir: Path, quote_entry: dict[str, Any]) -> Path:
     existing = quotes_path.read_text(encoding="utf-8") if quotes_path.exists() else ""
     quotes_path.write_text(existing + "\n".join(lines), encoding="utf-8")
     return quotes_path
+
+
+def _verify_smtp_login(cfg: dict[str, Any]) -> None:
+    """Verify SMTP credentials against the configured mail server before saving."""
+    host = str(cfg.get("smtp_host", "")).strip()
+    if not host:
+        raise ValueError("Unsupported custom domain: please configure mail server host via CLI connect.")
+    port = int(cfg["smtp_port"])
+    ctx = ssl.create_default_context()
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, context=ctx, timeout=15) as server:
+                server.login(cfg["email"], cfg["password"])
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as server:
+                server.starttls(context=ctx)
+                server.login(cfg["email"], cfg["password"])
+    except smtplib.SMTPAuthenticationError as exc:
+        raise ValueError(
+            "Sign-in was rejected. For Gmail, Yahoo, or iCloud, create and paste a 16-character App Password using the link above."
+        ) from exc
+    except (OSError, smtplib.SMTPException) as exc:
+        raise ValueError(f"Could not connect to {host}: {exc}") from exc
 
 
 def _send_email(cfg: dict[str, Any], draft: dict[str, Any]) -> str:
@@ -275,6 +308,306 @@ def _cmd_check_replies(args: argparse.Namespace) -> int:
     return 0
 
 
+@lru_cache(maxsize=8)
+def _load_ui_asset(filename: str) -> bytes:
+    asset_path = Path(__file__).resolve().parent / filename
+    return asset_path.read_bytes()
+
+
+def _safe_account_summary(profile_dir: Path) -> dict[str, Any]:
+    cfg_path = mail_config_path(profile_dir)
+    if not cfg_path.exists():
+        return {"connected": False, "email": "", "provider": ""}
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    addr = str(cfg.get("email", "")).strip()
+    return {"connected": bool(addr and cfg.get("password")), "email": addr, "provider": str(cfg.get("provider", ""))}
+
+
+def _find_chromium_app_browser() -> str | None:
+    if sys.platform == "win32":
+        candidates = []
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_key)
+            if base:
+                candidates.append(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+                candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate)
+    return shutil.which("msedge") or shutil.which("google-chrome") or shutil.which("chromium")
+
+
+def _launch_app_window(url: str) -> None:
+    browser_exe = _find_chromium_app_browser()
+    if browser_exe:
+        kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        subprocess.Popen([browser_exe, f"--app={url}", "--window-size=1040,780"], **kwargs)
+        return
+    webbrowser.open(url)
+
+
+def _send_selected_drafts(profile_dir: Path, drafts_dir: Path, indices: list[int]) -> list[dict[str, Any]]:
+    cfg = json.loads(mail_config_path(profile_dir).read_text(encoding="utf-8"))
+    drafts = load_drafts(drafts_dir)
+    sent_log = profile_dir / "sent_log.local.json"
+    history: list[dict[str, Any]] = json.loads(sent_log.read_text(encoding="utf-8")) if sent_log.exists() else []
+    newly_sent: list[dict[str, Any]] = []
+    for idx in indices:
+        path, draft = drafts[idx - 1]
+        if draft.get("status") == "sent":
+            continue
+        msg_id = _send_email(cfg, draft)
+        now = datetime.now(UTC).isoformat()
+        draft["status"] = "sent"
+        draft["approved"] = False
+        draft["sent_at"] = now
+        draft["message_id"] = msg_id
+        save_draft(path, draft)
+        entry = {
+            "listing_id": draft["listing_id"],
+            "vin": draft.get("vin", ""),
+            "to_email": draft["to_email"],
+            "subject": draft["subject"],
+            "sent_at": now,
+        }
+        history.append(entry)
+        newly_sent.append(entry)
+    sent_log.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    return newly_sent
+
+
+def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[ThreadingHTTPServer, dict[str, Any]]:
+    state: dict[str, Any] = {
+        "done_event": threading.Event(),
+        "action": "done",
+        "seen_client": False,
+        "last_ping": time.monotonic(),
+        "closing": False,
+    }
+    lock = threading.Lock()
+
+    class ReviewHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            route = self.path.split("?")[0]
+            if route == "/":
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", _load_ui_asset("outreach_ui.html"))
+                return
+            if route == "/theme.css":
+                self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", _load_ui_asset("theme.css"))
+                return
+            if route == "/outreach_ui.css":
+                self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", _load_ui_asset("outreach_ui.css"))
+                return
+            if route == "/outreach_ui.js":
+                self._send_bytes(HTTPStatus.OK, "application/javascript; charset=utf-8", _load_ui_asset("outreach_ui.js"))
+                return
+            if route == "/api/ping":
+                state["seen_client"] = True
+                state["last_ping"] = time.monotonic()
+                self._send_json(HTTPStatus.OK, {"ok": True, "closing": bool(state["closing"])})
+                return
+            if route == "/api/state":
+                state["seen_client"] = True
+                state["last_ping"] = time.monotonic()
+                with lock:
+                    drafts = [item[1] for item in load_drafts(drafts_dir)]
+                    account = _safe_account_summary(profile_dir)
+                self._send_json(HTTPStatus.OK, {"account": account, "drafts": drafts})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown route."})
+
+        def do_POST(self) -> None:
+            route = self.path.split("?")[0]
+            state["last_ping"] = time.monotonic()
+            try:
+                body = self._read_json()
+                if route == "/api/open-url":
+                    target_url = str(body.get("url", "")).strip()
+                    if not target_url.startswith("https://"):
+                        raise ValueError("Only https URLs may be opened.")
+                    webbrowser.open(target_url)
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                if route == "/api/account/connect":
+                    addr = str(body.get("email", "")).strip()
+                    secret = str(body.get("password", ""))
+                    if "@" not in addr or not secret:
+                        raise ValueError("Please enter both an email address and password.")
+                    provider = infer_provider(addr)
+                    defaults = PROVIDER_SETTINGS.get(provider, {})
+                    cfg = {
+                        "email": addr,
+                        "provider": provider,
+                        "password": secret,
+                        "smtp_host": defaults.get("smtp_host", ""),
+                        "smtp_port": int(defaults.get("smtp_port", 465)),
+                        "imap_host": defaults.get("imap_host", ""),
+                        "imap_port": int(defaults.get("imap_port", 993)),
+                    }
+                    _verify_smtp_login(cfg)
+                    mail_config_path(profile_dir).write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                    self._send_json(HTTPStatus.OK, {"account": _safe_account_summary(profile_dir)})
+                    return
+
+                if route == "/api/draft/update":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        idx = int(body["index"])
+                        path, draft = drafts[idx]
+                        for key in ("to_email", "subject", "body", "ai_revision_note", "status"):
+                            if key in body:
+                                draft[key] = body[key]
+                        if "approved" in body:
+                            draft["approved"] = bool(body["approved"])
+                        save_draft(path, draft)
+                    self._send_json(HTTPStatus.OK, {"draft": draft})
+                    return
+
+                if route == "/api/draft/approve-all":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        updated = []
+                        for path, draft in drafts:
+                            if draft.get("status") != "sent" and str(draft.get("to_email", "")).strip():
+                                draft["approved"] = True
+                                draft["status"] = "draft"
+                                save_draft(path, draft)
+                            updated.append(draft)
+                    self._send_json(HTTPStatus.OK, {"drafts": updated})
+                    return
+
+                if route == "/api/send-approved":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        pick_indices = [
+                            idx
+                            for idx, (_, item) in enumerate(drafts, start=1)
+                            if item.get("approved") and item.get("status") != "sent"
+                        ]
+                        if not pick_indices:
+                            raise ValueError("No approved unsent drafts selected.")
+                        sent_items = _send_selected_drafts(profile_dir, drafts_dir, pick_indices)
+                        refreshed = [item[1] for item in load_drafts(drafts_dir)]
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"drafts": refreshed, "message": f"Sent {len(sent_items)} approved email(s)."},
+                    )
+                    return
+
+                if route in ("/api/finish", "/api/shutdown"):
+                    state["action"] = str(body.get("action", "done"))
+                    state["closing"] = True
+                    state["done_event"].set()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "message": "Session finished."})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API action."})
+            except (ValueError, KeyError, IndexError, OSError, smtplib.SMTPException) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ReviewHandler)
+    return server, state
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    server, state = _create_review_server(args.profile_dir, args.drafts_dir)
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/"
+    session_file = args.drafts_dir / ".ui_session.json"
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    try:
+        if args.self_test:
+            with urllib.request.urlopen(url, timeout=5) as resp_html:
+                html_code = resp_html.status
+            with urllib.request.urlopen(f"{url}api/state", timeout=5) as resp_state:
+                state_payload = json.loads(resp_state.read().decode("utf-8"))
+            sys.stdout.write(
+                f"Self-test passed: HTTP {html_code}, drafts={len(state_payload.get('drafts', []))}\n"
+            )
+            return 0
+
+        session_file.write_text(json.dumps({"port": port, "pid": os.getpid()}), encoding="utf-8")
+        if not args.no_open:
+            _launch_app_window(url)
+        sys.stdout.write(f"Quote review window open at {url}\n")
+        sys.stdout.flush()
+
+        while not state["done_event"].wait(timeout=0.5):
+            if state["seen_client"] and (time.monotonic() - state["last_ping"] > 6.5):
+                state["action"] = "window_closed"
+                break
+    except KeyboardInterrupt:
+        state["action"] = "interrupted"
+    finally:
+        state["closing"] = True
+        server.shutdown()
+        server.server_close()
+        if session_file.exists():
+            session_file.unlink()
+
+    drafts = [item[1] for item in load_drafts(args.drafts_dir)]
+    revisions = [
+        {"listing_id": item["listing_id"], "dealer_name": item["dealer_name"], "note": item["ai_revision_note"]}
+        for item in drafts
+        if str(item.get("ai_revision_note", "")).strip()
+    ]
+    summary = {
+        "action": state["action"],
+        "sent_count": sum(1 for item in drafts if item.get("status") == "sent"),
+        "approved_count": sum(1 for item in drafts if item.get("approved") and item.get("status") != "sent"),
+        "skipped_count": sum(1 for item in drafts if item.get("status") == "skipped"),
+        "ai_revisions": revisions,
+    }
+    sys.stdout.write(json.dumps(summary, indent=2) + "\n")
+    return 0
+
+
+def _cmd_close(args: argparse.Namespace) -> int:
+    session_file = args.drafts_dir / ".ui_session.json"
+    if not session_file.exists():
+        sys.stdout.write("No active review window found.\n")
+        return 0
+    session_data = json.loads(session_file.read_text(encoding="utf-8"))
+    port = int(session_data["port"])
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/shutdown",
+        data=b"{}",
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3):
+            sys.stdout.write("Closed active quote review window.\n")
+    except urllib.error.URLError:
+        sys.stdout.write("Stale review session cleared.\n")
+    if session_file.exists():
+        session_file.unlink()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for managing email drafts, approvals, sending, and reply parsing."""
     parser = argparse.ArgumentParser(description="Manage car quote email drafts, approval-gated sends, and replies.")
@@ -315,6 +648,15 @@ def main(argv: list[str] | None = None) -> int:
     p_chk = sub.add_parser("check-replies", help="Check inbox for dealer replies and log quotes")
     p_chk.add_argument("profile_dir", type=Path)
 
+    p_rev = sub.add_parser("review", help="Launch interactive Mini GUI to review, edit, approve, and send emails")
+    p_rev.add_argument("profile_dir", type=Path)
+    p_rev.add_argument("drafts_dir", type=Path)
+    p_rev.add_argument("--no-open", action="store_true", help="Serve locally without launching browser window")
+    p_rev.add_argument("--self-test", action="store_true", help="Run automated startup and health check then exit")
+
+    p_cls = sub.add_parser("close", help="Close an open quote review Mini GUI session")
+    p_cls.add_argument("drafts_dir", type=Path)
+
     args = parser.parse_args(argv)
     handlers = {
         "connect": _cmd_connect,
@@ -323,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
         "edit": _cmd_edit,
         "send": _cmd_send,
         "check-replies": _cmd_check_replies,
+        "review": _cmd_review,
+        "close": _cmd_close,
     }
     return handlers[args.command](args)
 

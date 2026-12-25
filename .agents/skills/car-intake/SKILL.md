@@ -16,6 +16,7 @@ Capture the buyer's hard constraints, feature priorities, location, and financin
    - Non-negotiable features (`awd`, `360_camera`, `leather_or_synthetic`, towing, 3rd row, CarPlay).
    - Cash vs financing (down payment, term, pre-approved APR) and trade-in status.
    - Annual miles and expected years of ownership (for fuel/TCO weighting).
+   - Preferred sign-off name (`buyer_name`) and whether to omit phone numbers (`include_phone = false`) in dealer quote drafts.
 3. Select the profile folder:
    - Use `data/personal/` for any real user search (gitignored).
    - Never place personal location, budget, or VINs in `data/sample_profile/`.

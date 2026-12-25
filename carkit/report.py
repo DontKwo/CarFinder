@@ -29,46 +29,75 @@ def _diff_summary(prev_path: Path, current: dict[str, Any]) -> list[str]:
 def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_dir: Path, top_n: int = 5) -> int:
     """Create itemized OTD quote-request email drafts for top-ranked listings."""
     drafts_dir.mkdir(parents=True, exist_ok=True)
+    prior_by_id: dict[str, dict[str, Any]] = {}
     for old_file in drafts_dir.glob("[0-9][0-9]_*"):
+        if old_file.suffix == ".json":
+            old_payload = json.loads(old_file.read_text(encoding="utf-8"))
+            if old_payload.get("listing_id"):
+                prior_by_id[str(old_payload["listing_id"])] = old_payload
         if old_file.suffix in (".json", ".txt", ".eml"):
             old_file.unlink()
     buyer = inp["preferences"].get("buyer", {})
     home_city = buyer.get("home_city", "my city")
     home_state = buyer.get("home_state", "WA")
     home_zip = buyer.get("home_zip", "")
+    buyer_name = str(buyer.get("buyer_name", "")).strip() or "[Your Name]"
+    include_phone = bool(buyer.get("include_phone", True))
+    buyer_phone = str(buyer.get("buyer_phone", "")).strip() if include_phone else ""
+    signoff_lines = ["Thank you,", buyer_name]
+    if buyer_phone:
+        signoff_lines.append(buyer_phone)
+    signoff = "\n".join(signoff_lines) + "\n"
     written = 0
 
     for item in results.get("kept", [])[:top_n]:
         lid = item["listing_id"]
-        subject = f"OTD Quote Request: {item['label']} (VIN {item['vin'] or item['stock_number']})"
-        target_price = item["negotiation"]["target_selling_price_usd"]
-        body = (
-            f"Hello {item['dealer_name']} Internet Sales Team,\n\n"
-            f"I am interested in your {item['label']} "
-            f"(VIN: {item['vin'] or 'N/A'}, Stock #: {item['stock_number'] or 'N/A'}) "
-            f"listed at {item['url']}.\n\n"
-            f"I am located in {home_city}, {home_state} {home_zip} and am comparing itemized Out-The-Door (OTD) "
-            f"quotes from several dealers this week. Could you please send a written OTD breakdown including:\n"
-            f"1. Selling price before rebates (I am targeting ${target_price:,.0f} before incentives)\n"
-            f"2. Applicable manufacturer rebates or promotional APR offers\n"
-            f"3. Dealer documentation fee\n"
-            f"4. Any dealer-installed accessories or add-ons (please confirm $0 if optional)\n"
-            f"5. Exact sales tax and title/registration fees for ZIP {home_zip}\n\n"
-            f"If the numbers line up, I am ready to move forward quickly.\n\n"
-            f"Thank you,\n[Your Name]\n[Your Phone]\n"
-        )
-        payload = {
-            "listing_id": lid,
-            "dealer_name": item["dealer_name"],
-            "vin": item.get("vin", ""),
-            "to_email": item.get("dealer_email", ""),
-            "subject": subject,
-            "body": body,
-            "listing_url": item["url"],
-            "asking_otd_usd": item["asking_otd_usd"],
-            "target_otd_usd": item["target_otd_usd"],
-            "status": "draft",
-        }
+        prior = prior_by_id.get(lid, {})
+        if prior.get("status") == "sent":
+            payload = dict(prior)
+            payload["rank"] = item["rank"]
+            subject = payload["subject"]
+            body = payload["body"]
+        else:
+            subject = f"OTD Quote Request: {item['label']} (VIN {item['vin'] or item['stock_number']})"
+            target_price = item["negotiation"]["target_selling_price_usd"]
+            body = (
+                f"Hello {item['dealer_name']} Internet Sales Team,\n\n"
+                f"I am interested in your {item['label']} "
+                f"(VIN: {item['vin'] or 'N/A'}, Stock #: {item['stock_number'] or 'N/A'}) "
+                f"listed at {item['url']}.\n\n"
+                f"I am located in {home_city}, {home_state} {home_zip} and am comparing itemized Out-The-Door (OTD) "
+                f"quotes from several dealers this week. Could you please send a written OTD breakdown including:\n"
+                f"1. Selling price before rebates (I am targeting ${target_price:,.0f} before incentives)\n"
+                f"2. Applicable manufacturer rebates or promotional APR offers\n"
+                f"3. Dealer documentation fee\n"
+                f"4. Any dealer-installed accessories or add-ons (please confirm $0 if optional)\n"
+                f"5. Exact sales tax and title/registration fees for ZIP {home_zip}\n\n"
+                f"If the numbers line up, I am ready to move forward quickly.\n\n"
+                f"{signoff}"
+            )
+            payload = {
+                "listing_id": lid,
+                "rank": item["rank"],
+                "vehicle_label": item["label"],
+                "dealer_name": item["dealer_name"],
+                "dealer_city": item.get("dealer_city", ""),
+                "dealer_state": item.get("dealer_state", ""),
+                "distance_miles": item.get("distance_miles", 0.0),
+                "drive_hours": item.get("drive_hours", 0.0),
+                "vin": item.get("vin", ""),
+                "to_email": prior.get("to_email") or item.get("dealer_email", ""),
+                "dealer_contact_url": item.get("dealer_contact_url", ""),
+                "subject": subject,
+                "body": body,
+                "listing_url": item["url"],
+                "asking_price_usd": item["asking_price_usd"],
+                "asking_otd_usd": item["asking_otd_usd"],
+                "target_otd_usd": item["target_otd_usd"],
+                "approved": bool(prior.get("approved", False)),
+                "ai_revision_note": str(prior.get("ai_revision_note", "")),
+                "status": prior.get("status", "draft"),
+            }
         base_name = f"{item['rank']:02d}_{lid}"
         (drafts_dir / f"{base_name}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
         (drafts_dir / f"{base_name}.txt").write_text(

@@ -10,9 +10,9 @@ When the user asks to find a car ("help me find my new car"), run this repositor
 4. Live links only: verify every listing URL returns HTTP 200 and is not sold via `scripts/verify_links.py`.
 5. Privacy separation: keep all real user data, location, email settings, and outputs inside gitignored `data/personal/`, `research/personal/`, and `out/`.
 6. Concise chat replies: save full comparisons, specs, sensitivity tables, and logs to `out/<profile>/report.md` and `out/<profile>/sources.md`. In chat, present a short scannable summary of top picks and links, expanding details only when asked.
-7. Plain-English UX: never mention internal jargon (`SMTP`, `IMAP`, `TOML`, `JSON-LD`, `Python`, `CLI flags`) to the user. Before triggering any email sign-in or signup popup, briefly explain in plain words what is opening and why.
-8. Dedicated email recommendation: always advise creating a fresh car-shopping email (and offer to open account creation) so dealers cannot spam the user's main inbox and the AI never accesses their primary inbox.
-9. One-by-one draft approval: show each email draft individually and wait for the user to approve, edit, or skip it before sending and moving to the next (send all at once only when explicitly asked).
+7. Plain-English UX: never mention internal jargon (`SMTP`, `IMAP`, `TOML`, `JSON-LD`, `Python`, `CLI flags`) to the user. Before popping up the review window or email sign-in, briefly explain in plain words what is opening and why.
+8. Dedicated email recommendation: advise creating a fresh car-shopping email with built-in 1-click signup and login controls inside the Quote Outreach Mini GUI so dealers cannot spam the user's main inbox and the AI never touches their primary inbox.
+9. Pop-up review & AI revision loop: launch `scripts/mail_manager.py review` automatically so the user can browse, edit, approve, connect email, and send in one window; run `scripts/mail_manager.py close` whenever editing drafts in response to user feedback, then re-open cleanly.
 10. On-demand reply checking: only check the inbox for dealer replies when the user asks, unless they explicitly request continuous monitoring.
 
 ## Workflow Skills (`.agents/skills/`)

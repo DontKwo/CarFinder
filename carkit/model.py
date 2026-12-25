@@ -209,6 +209,7 @@ def _evaluate_one(
         "dealer_city": listing.get("dealer_city", ""),
         "dealer_state": listing.get("dealer_state", ""),
         "dealer_email": listing.get("dealer_email", ""),
+        "dealer_contact_url": listing.get("dealer_contact_url", ""),
         "distance_miles": float(listing.get("distance_miles", 0.0)),
         "drive_hours": float(listing.get("drive_hours", 0.0)),
         "exterior_color": listing.get("exterior_color", ""),

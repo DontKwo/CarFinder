@@ -5,20 +5,21 @@ description: Walk through quote email drafts one by one for user edits/approval,
 
 # Dealer Outreach
 
-Guide the buyer through reviewing, editing, approving, and sending quote emails one by one, using plain, non-technical language.
+Guide the buyer through reviewing, editing, approving, and sending quote emails using the pop-up Quote Outreach Mini GUI, using plain, non-technical language.
 
 ## Communication & Safety Rules
 
 - Never expose technical terms (`SMTP`, `IMAP`, `env vars`, `JSON`, `TOML`, `CLI flags`) in chat with the user.
-- Always recommend creating a fresh, dedicated car-shopping email account before signing in (and offer to open signup in the browser) so dealers cannot spam their main inbox and the AI never accesses their personal inbox.
-- Before popping up or prompting for email sign-in, briefly tell the user what is about to open and why in plain words.
-- Default to one-by-one approval: show Draft #1, wait for the user to approve sending, request edits, or skip, then proceed to Draft #2. Only send multiple or all drafts together when the user explicitly grants blanket permission.
+- Open the Quote Outreach Mini GUI automatically (`python scripts/mail_manager.py review data/<profile> out/<profile>/outreach_drafts`) instead of dumping all drafts into chat one by one, unless the user explicitly asks to review inside chat.
+- Inside the Mini GUI (and when offering email connection), recommend a fresh dedicated car-shopping email account and offer 1-click browser buttons to open account creation, open app-password setup, verify/connect login, or open formatted drafts directly in Gmail Web. Never leave the user to hunt for signup pages alone.
+- Before popping up the review window or sign-in flow, briefly tell the user in plain words what is about to open and why.
+- If the user asks in chat for draft changes while the Mini GUI is open, close it first (`python scripts/mail_manager.py close out/<profile>/outreach_drafts`), apply the requested edits cleanly, and re-open it. When the user clicks `Send Notes to AI & Close` inside the GUI, read the returned `ai_revisions`, update every flagged draft, and re-open the GUI automatically.
+- Only send approved drafts (`--pick` / GUI confirmation modal, or `--approve-all` when explicitly authorized).
 - Do not continuously monitor the inbox. Only check for dealer replies when the user asks (unless they explicitly ask for ongoing monitoring).
 
 ## Workflow
 
-1. Draft emails during analysis (`python -m carkit data/<profile> --draft-emails`). Each draft creates a readable preview (`.txt`) and a one-click mail draft (`.eml`).
-2. Present drafts one at a time in chat (`show <index>`), allowing edits via `python scripts/mail_manager.py edit out/<profile>/outreach_drafts <index> ...` or generating more drafts (`--top 10` / `--all-drafts`).
-3. When the user is ready to send, suggest creating a fresh email (`python scripts/mail_manager.py connect data/<profile> --open-signup`), explain briefly that a sign-in prompt will appear so approved emails can be sent from that address, and connect it locally.
-4. Send only the individually approved draft (`python scripts/mail_manager.py send data/<profile> out/<profile>/outreach_drafts --pick 1 --yes`), or use `--approve-all` only after explicit blanket approval.
-5. When the user asks to check for replies, run `python scripts/mail_manager.py check-replies data/<profile>` to log quoted numbers into `quotes.toml`, re-run `carkit`, and offer follow-up drafts.
+1. Draft emails during analysis (`python -m carkit data/<profile> --draft-emails`), populating `buyer_name` and optional `buyer_phone` from `preferences.toml`.
+2. Pop up the Quote Outreach Mini GUI (`python scripts/mail_manager.py review data/<profile> out/<profile>/outreach_drafts`) so the user can review formatted emails side-by-side, open dealer contact/listing pages, connect or create a dedicated email, approve/skip drafts, enter revision notes, and send approved messages.
+3. Whenever the user requests revisions (either in chat or via `ai_revisions` returned when closing the GUI), run `close`, apply edits (`mail_manager.py edit`), and re-launch `review`.
+4. When the user asks to check for replies, run `python scripts/mail_manager.py check-replies data/<profile>` to log quoted numbers into `quotes.toml`, re-run `carkit`, and offer follow-up drafts.

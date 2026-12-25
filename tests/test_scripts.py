@@ -1,10 +1,17 @@
 """Tests for HTML/JSON-LD listing scraper, URL verifier, and email manager."""
 
+import json
 import tempfile
+import threading
 import unittest
+import urllib.request
 from pathlib import Path
 
+from carkit.inputs import load_profile, resolved_inputs
+from carkit.model import score_listings
+from carkit.report import write_outreach_drafts
 from scripts.mail_manager import (
+    _create_review_server,
     append_quote_toml,
     infer_provider,
     load_drafts,
@@ -79,6 +86,80 @@ class ScriptTests(unittest.TestCase):
             self.assertTrue(draft_json.with_suffix(".eml").exists())
             quotes_file = append_quote_toml(profile_dir, {"listing_id": "car1", "quoted_otd_usd": 44731.5})
             self.assertIn("quoted_otd_usd = 44731.5", quotes_file.read_text(encoding="utf-8"))
+
+    def test_write_outreach_drafts_respects_name_and_no_phone(self) -> None:
+        raw = load_profile(Path("data/sample_profile"))
+        inp = resolved_inputs(raw, "v")
+        inp["preferences"]["buyer"]["buyer_name"] = "Alex Buyer"
+        inp["preferences"]["buyer"]["buyer_phone"] = "555-0100"
+        inp["preferences"]["buyer"]["include_phone"] = False
+        results = score_listings(inp)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            drafts_dir = Path(temp_dir)
+            count = write_outreach_drafts(results, inp, drafts_dir, top_n=1)
+            self.assertEqual(count, 1)
+            draft = load_drafts(drafts_dir)[0][1]
+            self.assertIn("Alex Buyer", draft["body"])
+            self.assertNotIn("555-0100", draft["body"])
+            self.assertNotIn("[Your Phone]", draft["body"])
+
+    def test_review_mini_gui_server_state_edit_approve_and_finish(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            profile_dir = root / "profile"
+            drafts_dir = root / "drafts"
+            profile_dir.mkdir()
+            drafts_dir.mkdir()
+            draft_file = drafts_dir / "01_demo.json"
+            save_draft(
+                draft_file,
+                {
+                    "listing_id": "demo",
+                    "rank": 1,
+                    "dealer_name": "Sample Motors",
+                    "to_email": "sales@example.com",
+                    "subject": "Quote Request",
+                    "body": "Hello team",
+                    "status": "draft",
+                    "approved": False,
+                },
+            )
+            server, state = _create_review_server(profile_dir, drafts_dir)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(payload["drafts"]), 1)
+                self.assertFalse(payload["account"]["connected"])
+
+                update_req = urllib.request.Request(
+                    f"{base}/api/draft/update",
+                    data=json.dumps({"index": 0, "approved": True, "ai_revision_note": "Lower target by $500"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(update_req, timeout=5) as resp_upd:
+                    updated = json.loads(resp_upd.read().decode("utf-8"))
+                self.assertTrue(updated["draft"]["approved"])
+                self.assertEqual(updated["draft"]["ai_revision_note"], "Lower target by $500")
+
+                fin_req = urllib.request.Request(
+                    f"{base}/api/finish",
+                    data=json.dumps({"action": "request_ai_edits"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(fin_req, timeout=5) as resp_fin:
+                    fin_data = json.loads(resp_fin.read().decode("utf-8"))
+                self.assertTrue(fin_data["ok"])
+                self.assertTrue(state["done_event"].wait(timeout=2))
+                self.assertEqual(state["action"], "request_ai_edits")
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

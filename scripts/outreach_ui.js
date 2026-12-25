@@ -1,0 +1,766 @@
+(function () {
+  "use strict";
+
+  const state = {
+    account: { connected: false, email: "", provider: "" },
+    drafts: [],
+    selectedIndex: 0,
+    dirty: false,
+    busy: false,
+    initializedDrawer: false,
+  };
+
+  function createNode(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      Object.entries(attrs).forEach(function (pair) {
+        const attrName = pair[0];
+        const attrValue = pair[1];
+        if (attrValue === undefined || attrValue === null) return;
+        if (attrName === "text") {
+          node.textContent = String(attrValue);
+        } else if (attrName === "hidden") {
+          node.hidden = Boolean(attrValue);
+        } else {
+          node.setAttribute(attrName, String(attrValue));
+        }
+      });
+    }
+    if (Array.isArray(children)) {
+      children.forEach(function (child) {
+        if (typeof child === "string") {
+          node.appendChild(document.createTextNode(child));
+        } else if (child) {
+          node.appendChild(child);
+        }
+      });
+    }
+    return node;
+  }
+
+  function makeButton(id, label, tooltip, className, frequency, btnType) {
+    return createNode("button", {
+      type: btnType || "button",
+      id: id,
+      class: className || "",
+      title: tooltip || label,
+      "data-frequency": frequency || "high",
+      text: label,
+    });
+  }
+
+  function buildShell() {
+    const root = document.getElementById("app-shell");
+    root.textContent = "";
+
+    const accountPillText = createNode("span", { class: "ui-icon-morph", id: "account-pill-text", text: "Loading email status..." });
+    const accountPill = createNode("span", { class: "account-pill", id: "account-pill", "data-connected": "false" }, [accountPillText]);
+
+    const btnToggleSetup = makeButton("btn-toggle-setup", "Email Setup", "Connect or create a dedicated car-shopping email", "", "high");
+    const btnTheme = makeButton("btn-theme", "Theme", "Switch light or dark theme", "", "high");
+    const btnCloseTop = makeButton("btn-close-top", "Done & Close", "Close review window and return to assistant", "", "high");
+
+    const topbar = createNode("header", { class: "topbar" }, [
+      createNode("div", { class: "topbar-title-group" }, [
+        createNode("h1", { text: "Quote Email Review" }),
+        accountPill,
+      ]),
+      createNode("div", { class: "topbar-actions" }, [btnToggleSetup, btnTheme, btnCloseTop]),
+    ]);
+
+    const btnOpenGmailSignup = makeButton("btn-open-gmail-signup", "Create New Gmail", "Open Google account creation in browser", "primary", "low");
+    const btnOpenOutlookSignup = makeButton("btn-open-outlook-signup", "Create New Outlook", "Open Outlook account creation in browser", "subtle", "low");
+    const btnOpenAppPw = makeButton("btn-open-app-pw", "Open Security Setup", "Open security page to create an app passcode", "subtle", "low");
+
+    const inputEmail = createNode("input", {
+      id: "input-email",
+      type: "email",
+      placeholder: "Enter dedicated email address",
+      required: "required",
+    });
+    const inputPassword = createNode("input", {
+      id: "input-password",
+      type: "password",
+      placeholder: "16-character security code",
+      required: "required",
+    });
+    const btnConnectSubmit = makeButton("btn-connect-submit", "Verify & Connect", "Verify login and connect dedicated email", "primary", "low", "submit");
+    const setupStatus = createNode("div", { class: "status-banner", id: "setup-status", role: "status", hidden: true });
+
+    const connectForm = createNode("form", { class: "setup-form", id: "connect-form" }, [
+      createNode("div", { class: "field-group" }, [
+        createNode("label", { for: "input-email", text: "Dedicated Car-Shopping Email" }),
+        inputEmail,
+      ]),
+      createNode("div", { class: "field-group" }, [
+        createNode("label", { for: "input-password", text: "Email App Passcode" }),
+        inputPassword,
+      ]),
+      createNode("div", {}, [btnConnectSubmit]),
+    ]);
+
+    const setupWrap = createNode("section", { class: "ui-expand-morph", id: "setup-drawer-wrap", "data-open": "false", "data-frequency": "low" }, [
+      createNode("div", { class: "ui-expand-inner" }, [
+        createNode("div", { class: "setup-drawer" }, [
+          createNode("p", {
+            class: "setup-intro",
+            text: "Create or connect a dedicated email account just for car quotes. Dealers only reply to that address, and your main inbox stays private.",
+          }),
+          createNode("div", { class: "setup-quick-row" }, [btnOpenGmailSignup, btnOpenOutlookSignup, btnOpenAppPw]),
+          connectForm,
+          setupStatus,
+        ]),
+      ]),
+    ]);
+
+    const sidebarSummary = createNode("span", { class: "sidebar-summary", id: "sidebar-summary", text: "Loading drafts..." });
+    const btnApproveAll = makeButton("btn-approve-all", "Approve All", "Approve all unsent drafts with dealer emails", "subtle", "high");
+    const draftList = createNode("div", { class: "draft-list ui-rubber-scroll", id: "draft-list", role: "listbox", "aria-label": "Email drafts" });
+
+    const sidebar = createNode("aside", { class: "sidebar" }, [
+      createNode("div", { class: "sidebar-head" }, [sidebarSummary, btnApproveAll]),
+      draftList,
+    ]);
+
+    const globalStatus = createNode("div", { id: "global-status", class: "status-banner", role: "status", hidden: true });
+    const draftHeading = createNode("h2", { id: "draft-heading", text: "Select a draft" });
+    const draftMeta = createNode("div", { class: "vehicle-meta", id: "draft-meta" });
+    const linkListing = createNode("a", { class: "link-btn", id: "link-listing", href: "#listing", target: "_blank", rel: "noopener noreferrer", text: "Open Listing" });
+    const linkDealerContact = createNode("a", { class: "link-btn", id: "link-dealer-contact", href: "#contact", target: "_blank", rel: "noopener noreferrer", hidden: true, text: "Dealer Contact Form" });
+
+    const fieldTo = createNode("input", { id: "field-to", type: "text", placeholder: "Enter dealer sales email if not listed" });
+    const missingEmailHint = createNode("p", {
+      class: "hint-text",
+      id: "missing-email-hint",
+      hidden: true,
+      text: "This dealer hides its email behind a web contact form. Enter a salesperson email above, or open More options to copy formatted text and open their contact page.",
+    });
+    const fieldSubject = createNode("input", { id: "field-subject", type: "text" });
+    const fieldBody = createNode("textarea", { id: "field-body" });
+    const fieldAiNote = createNode("input", {
+      id: "field-ai-note",
+      type: "text",
+      placeholder: "Ask for a lower price target, firmer tone, or cash buyer note",
+    });
+
+    const editorPane = createNode("section", { class: "editor-pane ui-rubber-scroll", id: "editor-pane", "aria-live": "polite" }, [
+      globalStatus,
+      createNode("div", { class: "vehicle-bar" }, [
+        createNode("div", {}, [draftHeading, draftMeta]),
+        createNode("div", { class: "link-row" }, [linkListing, linkDealerContact]),
+      ]),
+      createNode("div", { class: "field-group" }, [
+        createNode("label", { for: "field-to", text: "To (Dealer Internet Sales Email)" }),
+        fieldTo,
+        missingEmailHint,
+      ]),
+      createNode("div", { class: "field-group" }, [
+        createNode("label", { for: "field-subject", text: "Subject" }),
+        fieldSubject,
+      ]),
+      createNode("div", { class: "field-group" }, [
+        createNode("label", { for: "field-body", text: "Formatted Message" }),
+        fieldBody,
+      ]),
+      createNode("div", { class: "ai-note-section" }, [
+        createNode("div", { class: "field-group" }, [
+          createNode("label", { for: "field-ai-note", text: "Ask AI for Revisions on This Draft (Optional)" }),
+          fieldAiNote,
+        ]),
+      ]),
+    ]);
+
+    const mainWorkspace = createNode("main", { class: "workspace", id: "main-workspace" }, [sidebar, editorPane]);
+
+    const btnApprove = makeButton("btn-approve", "Approve & Next", "Save edits and approve this draft", "primary", "high");
+    const btnSkip = makeButton("btn-skip", "Skip", "Skip this dealer for now", "", "high");
+    const btnSaveDraft = makeButton("btn-save-draft", "Save Edits", "Save current edits without approving", "", "high");
+    const btnAiReviseClose = makeButton("btn-ai-revise-close", "Send Notes to AI & Close", "Close window so AI applies requested revisions", "subtle", "low");
+    btnAiReviseClose.hidden = true;
+    const btnSendApproved = makeButton("btn-send-approved", "Send Approved", "Review recipients and send approved emails", "primary", "low");
+
+    const btnGmailWeb = makeButton("btn-gmail-web", "Open in Gmail Web", "Open prefilled draft in Gmail Web", "", "high");
+    const btnCopyFormatted = makeButton("btn-copy-formatted", "Copy Subject & Message", "Copy formatted email text to clipboard", "", "high");
+    const btnMarkSent = makeButton("btn-mark-sent", "Mark as Sent Manually", "Mark this draft as sent", "", "high");
+    const btnDoneClose = makeButton("btn-done-close", "Done & Close Window", "Save changes and close window", "", "low");
+
+    const moreMenu = createNode("details", { class: "more-menu", id: "more-menu" }, [
+      createNode("summary", { text: "More options" }),
+      createNode("div", { class: "more-panel ui-mask-reveal" }, [btnGmailWeb, btnCopyFormatted, btnMarkSent, btnDoneClose]),
+    ]);
+
+    const footerBar = createNode("footer", { class: "footer-bar" }, [
+      createNode("div", { class: "footer-group" }, [btnApprove, btnSkip, btnSaveDraft]),
+      createNode("div", { class: "footer-group" }, [btnAiReviseClose, btnSendApproved, moreMenu]),
+    ]);
+
+    const confirmDesc = createNode("p", { class: "setup-intro", id: "confirm-desc" });
+    const confirmList = createNode("ul", { class: "modal-list", id: "confirm-list" });
+    const btnConfirmCancel = makeButton("btn-confirm-cancel", "Cancel", "Cancel sending", "", "high");
+    const btnConfirmSend = makeButton("btn-confirm-send", "Send Now", "Confirm and send approved emails", "primary", "low");
+    const confirmDialog = createNode("dialog", { class: "confirm-dialog ui-mask-reveal", id: "confirm-dialog", "aria-labelledby": "confirm-title" }, [
+      createNode("h3", { id: "confirm-title", text: "Confirm Sending Approved Emails" }),
+      confirmDesc,
+      confirmList,
+      createNode("div", { class: "modal-actions" }, [btnConfirmCancel, btnConfirmSend]),
+    ]);
+
+    root.appendChild(topbar);
+    root.appendChild(setupWrap);
+    root.appendChild(mainWorkspace);
+    root.appendChild(footerBar);
+    root.appendChild(confirmDialog);
+
+    return {
+      appShell: root,
+      mainWorkspace: mainWorkspace,
+      accountPill: accountPill,
+      accountPillText: accountPillText,
+      btnToggleSetup: btnToggleSetup,
+      setupWrap: setupWrap,
+      btnOpenGmailSignup: btnOpenGmailSignup,
+      btnOpenOutlookSignup: btnOpenOutlookSignup,
+      btnOpenAppPw: btnOpenAppPw,
+      connectForm: connectForm,
+      inputEmail: inputEmail,
+      inputPassword: inputPassword,
+      btnConnectSubmit: btnConnectSubmit,
+      setupStatus: setupStatus,
+      globalStatus: globalStatus,
+      sidebarSummary: sidebarSummary,
+      draftList: draftList,
+      draftHeading: draftHeading,
+      draftMeta: draftMeta,
+      linkListing: linkListing,
+      linkDealerContact: linkDealerContact,
+      fieldTo: fieldTo,
+      missingEmailHint: missingEmailHint,
+      fieldSubject: fieldSubject,
+      fieldBody: fieldBody,
+      fieldAiNote: fieldAiNote,
+      btnApproveAll: btnApproveAll,
+      btnApprove: btnApprove,
+      btnSkip: btnSkip,
+      btnSaveDraft: btnSaveDraft,
+      btnAiReviseClose: btnAiReviseClose,
+      btnSendApproved: btnSendApproved,
+      btnGmailWeb: btnGmailWeb,
+      btnCopyFormatted: btnCopyFormatted,
+      btnMarkSent: btnMarkSent,
+      btnDoneClose: btnDoneClose,
+      btnCloseTop: btnCloseTop,
+      btnTheme: btnTheme,
+      moreMenu: moreMenu,
+      confirmDialog: confirmDialog,
+      confirmDesc: confirmDesc,
+      confirmList: confirmList,
+      btnConfirmCancel: btnConfirmCancel,
+      btnConfirmSend: btnConfirmSend,
+    };
+  }
+
+  const elements = buildShell();
+
+  function pulseConfirm(button) {
+    if (!button) return;
+    button.classList.remove("ui-pulse-confirm");
+    void button.offsetWidth;
+    button.classList.add("ui-pulse-confirm");
+  }
+
+  function showStatus(bannerEl, message, tone) {
+    bannerEl.textContent = message;
+    bannerEl.dataset.tone = tone || "info";
+    bannerEl.hidden = !message;
+  }
+
+  window.addEventListener("error", function (event) {
+    showStatus(elements.globalStatus, event.message || "Unexpected window error occurred.", "error");
+  });
+
+  window.addEventListener("unhandledrejection", function (event) {
+    const reason = event.reason && event.reason.message ? event.reason.message : "Action failed.";
+    showStatus(elements.globalStatus, reason, "error");
+  });
+
+  async function apiRequest(url, options) {
+    try {
+      const response = await fetch(url, options);
+      const data = await response.json();
+      if (!response.ok || data.error) {
+        throw new Error(data.error || "Request failed.");
+      }
+      return data;
+    } catch (err) {
+      throw err instanceof Error ? err : new Error("Network communication error.");
+    }
+  }
+
+  function effectiveState(draft) {
+    if (draft.status === "sent") return "sent";
+    if ((draft.ai_revision_note || "").trim()) return "revise";
+    if (draft.approved) return "approved";
+    if (draft.status === "skipped") return "skipped";
+    return "draft";
+  }
+
+  function stateLabel(draftState) {
+    const labels = {
+      sent: "Sent",
+      revise: "AI Edit",
+      approved: "Approved",
+      skipped: "Skipped",
+      draft: "Draft",
+    };
+    return labels[draftState] || "Draft";
+  }
+
+  function formatMoney(value) {
+    const num = Number(value || 0);
+    return num > 0 ? `$${Math.round(num).toLocaleString("en-US")}` : "N/A";
+  }
+
+  function renderAccount() {
+    elements.accountPill.dataset.connected = String(Boolean(state.account.connected));
+    elements.accountPillText.dataset.changing = "true";
+    setTimeout(function () {
+      elements.accountPillText.textContent = state.account.connected
+        ? `Connected: ${state.account.email}`
+        : "Not signed in";
+      elements.accountPillText.dataset.changing = "false";
+    }, 60);
+    if (!state.account.connected && !state.initializedDrawer) {
+      elements.setupWrap.dataset.open = "true";
+      state.initializedDrawer = true;
+    }
+  }
+
+  function renderSidebar() {
+    elements.draftList.textContent = "";
+    let approvedCount = 0;
+    let reviseCount = 0;
+    let sentCount = 0;
+
+    state.drafts.forEach(function (draft, index) {
+      const itemState = effectiveState(draft);
+      if (itemState === "approved") approvedCount += 1;
+      if (itemState === "revise") reviseCount += 1;
+      if (itemState === "sent") sentCount += 1;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "draft-item";
+      btn.dataset.frequency = "high";
+      btn.dataset.selected = String(index === state.selectedIndex);
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(index === state.selectedIndex));
+
+      const top = document.createElement("div");
+      top.className = "draft-item-top";
+
+      const title = document.createElement("span");
+      title.className = "draft-item-title";
+      title.textContent = `#${draft.rank || index + 1} ${draft.dealer_name}`;
+
+      const badge = document.createElement("span");
+      badge.className = "status-tag";
+      badge.dataset.state = itemState;
+      badge.textContent = stateLabel(itemState);
+
+      top.appendChild(title);
+      top.appendChild(badge);
+
+      const sub = document.createElement("span");
+      sub.className = "draft-item-sub";
+      sub.textContent = `${draft.vehicle_label || draft.listing_id} | Est. OTD ${formatMoney(draft.asking_otd_usd)}`;
+
+      btn.appendChild(top);
+      btn.appendChild(sub);
+      btn.addEventListener("click", async function () {
+        await saveCurrentIfDirty();
+        state.selectedIndex = index;
+        renderSidebar();
+        renderEditor();
+      });
+
+      elements.draftList.appendChild(btn);
+    });
+
+    elements.sidebarSummary.textContent = `${approvedCount} approved, ${sentCount} sent, ${reviseCount} AI edits`;
+    elements.btnSendApproved.textContent = `Send Approved (${approvedCount})`;
+    elements.btnSendApproved.disabled = approvedCount === 0 || state.busy;
+    elements.btnAiReviseClose.hidden = reviseCount === 0;
+  }
+
+  function renderEditor() {
+    const draft = state.drafts[state.selectedIndex];
+    if (!draft) {
+      elements.draftHeading.textContent = "No email drafts found";
+      elements.draftMeta.textContent = "";
+      return;
+    }
+    const isSent = draft.status === "sent";
+    elements.draftHeading.textContent = `#${draft.rank || state.selectedIndex + 1} ${draft.vehicle_label || draft.listing_id}`;
+    const dist = draft.distance_miles ? `${Math.round(draft.distance_miles)} mi` : "";
+    elements.draftMeta.textContent = [
+      draft.dealer_name,
+      dist,
+      `Est. OTD ${formatMoney(draft.asking_otd_usd)}`,
+      `Target OTD ${formatMoney(draft.target_otd_usd)}`,
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    elements.linkListing.href = draft.listing_url || "#listing";
+    if (draft.dealer_contact_url) {
+      elements.linkDealerContact.href = draft.dealer_contact_url;
+      elements.linkDealerContact.hidden = false;
+    } else {
+      elements.linkDealerContact.hidden = true;
+    }
+
+    elements.fieldTo.value = draft.to_email || "";
+    elements.fieldSubject.value = draft.subject || "";
+    elements.fieldBody.value = draft.body || "";
+    elements.fieldAiNote.value = draft.ai_revision_note || "";
+    elements.missingEmailHint.hidden = Boolean((draft.to_email || "").trim());
+
+    elements.fieldTo.disabled = isSent;
+    elements.fieldSubject.disabled = isSent;
+    elements.fieldBody.disabled = isSent;
+    elements.btnApprove.disabled = isSent;
+    elements.btnApprove.textContent = draft.approved ? "Approved (Next)" : "Approve & Next";
+    elements.btnSkip.disabled = isSent;
+    elements.btnSaveDraft.disabled = isSent;
+    state.dirty = false;
+  }
+
+  async function saveDraftToServer(overrides) {
+    const draft = state.drafts[state.selectedIndex];
+    if (!draft) return;
+    const payload = {
+      index: state.selectedIndex,
+      to_email: elements.fieldTo.value.trim(),
+      subject: elements.fieldSubject.value,
+      body: elements.fieldBody.value,
+      ai_revision_note: elements.fieldAiNote.value.trim(),
+      approved: draft.approved,
+      status: draft.status,
+      ...overrides,
+    };
+    const data = await apiRequest("/api/draft/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.drafts[state.selectedIndex] = data.draft;
+    state.dirty = false;
+    renderSidebar();
+    renderEditor();
+  }
+
+  async function saveCurrentIfDirty() {
+    if (!state.dirty) return;
+    await saveDraftToServer({});
+  }
+
+  function advanceToNextPending() {
+    const total = state.drafts.length;
+    for (let offset = 1; offset <= total; offset += 1) {
+      const idx = (state.selectedIndex + offset) % total;
+      const itemState = effectiveState(state.drafts[idx]);
+      if (itemState === "draft") {
+        state.selectedIndex = idx;
+        renderSidebar();
+        renderEditor();
+        return;
+      }
+    }
+  }
+
+  async function openExternalUrl(url, message) {
+    await apiRequest("/api/open-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: url }),
+    });
+    if (message) {
+      showStatus(elements.setupStatus, message, "info");
+    }
+  }
+
+  async function finishAndClose(action, button) {
+    await saveCurrentIfDirty();
+    pulseConfirm(button);
+    const result = await apiRequest("/api/finish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: action }),
+    });
+    showStatus(
+      elements.globalStatus,
+      result.message || "Saved. This window can now close while CarFinder continues.",
+      "success"
+    );
+    setTimeout(function () {
+      window.close();
+    }, 180);
+  }
+
+  function openConfirmModal() {
+    const approved = state.drafts.filter(function (draft) {
+      return draft.approved && draft.status !== "sent";
+    });
+    if (approved.length === 0) return;
+
+    const missingEmail = approved.filter(function (draft) {
+      return !(draft.to_email || "").trim();
+    });
+    elements.confirmList.textContent = "";
+    approved.forEach(function (draft) {
+      const li = document.createElement("li");
+      li.textContent = `${draft.dealer_name} (${draft.to_email || "Missing recipient email"}) - ${draft.subject}`;
+      elements.confirmList.appendChild(li);
+    });
+
+    if (!state.account.connected) {
+      elements.confirmDesc.textContent = "Connect your dedicated car-shopping email in Email Setup above before sending directly, or use Open in Gmail Web inside More options.";
+      elements.btnConfirmSend.disabled = true;
+    } else if (missingEmail.length > 0) {
+      elements.confirmDesc.textContent = "One or more approved drafts still need a dealer email address. Add recipient emails first or skip dealers that only use web contact forms.";
+      elements.btnConfirmSend.disabled = true;
+    } else {
+      elements.confirmDesc.textContent = `Ready to send ${approved.length} approved email(s) from ${state.account.email}:`;
+      elements.btnConfirmSend.disabled = false;
+    }
+
+    elements.mainWorkspace.setAttribute("inert", "");
+    elements.confirmDialog.showModal();
+  }
+
+  function closeConfirmModal() {
+    if (elements.confirmDialog.open) {
+      elements.confirmDialog.close();
+    }
+    elements.mainWorkspace.removeAttribute("inert");
+  }
+
+  function bindEvents() {
+    [elements.fieldTo, elements.fieldSubject, elements.fieldBody, elements.fieldAiNote].forEach(function (input) {
+      input.addEventListener("input", function () {
+        state.dirty = true;
+        if (input === elements.fieldTo) {
+          elements.missingEmailHint.hidden = Boolean(elements.fieldTo.value.trim());
+        }
+      });
+    });
+
+    elements.btnToggleSetup.addEventListener("click", function () {
+      const isOpen = elements.setupWrap.dataset.open === "true";
+      elements.setupWrap.dataset.open = String(!isOpen);
+    });
+
+    elements.btnTheme.addEventListener("click", function () {
+      const current = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = current;
+      pulseConfirm(elements.btnTheme);
+    });
+
+    elements.btnOpenGmailSignup.addEventListener("click", async function () {
+      elements.setupWrap.dataset.open = "true";
+      pulseConfirm(elements.btnOpenGmailSignup);
+      await openExternalUrl(
+        "https://accounts.google.com/SignUp",
+        "Opened Google account creation in your browser. After creating it, enter that address and an App Password below, or send from Gmail Web under More options."
+      );
+    });
+
+    elements.btnOpenOutlookSignup.addEventListener("click", async function () {
+      elements.setupWrap.dataset.open = "true";
+      pulseConfirm(elements.btnOpenOutlookSignup);
+      await openExternalUrl(
+        "https://signup.live.com/",
+        "Opened Outlook account creation in your browser. After creating it, enter that address and password below."
+      );
+    });
+
+    elements.btnOpenAppPw.addEventListener("click", async function () {
+      const addr = elements.inputEmail.value.toLowerCase();
+      let targetUrl = "https://myaccount.google.com/apppasswords";
+      if (addr.includes("outlook") || addr.includes("hotmail") || addr.includes("live.com")) {
+        targetUrl = "https://account.live.com/proofs/Manage";
+      } else if (addr.includes("yahoo")) {
+        targetUrl = "https://login.yahoo.com/account/security";
+      } else if (addr.includes("icloud") || addr.includes("me.com")) {
+        targetUrl = "https://account.apple.com/account/manage";
+      }
+      pulseConfirm(elements.btnOpenAppPw);
+      await openExternalUrl(targetUrl, "Opened your email security page so you can generate an App Password.");
+    });
+
+    elements.connectForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      elements.btnConnectSubmit.disabled = true;
+      elements.btnConnectSubmit.textContent = "Verifying...";
+      showStatus(elements.setupStatus, "Testing sign-in with your mail provider...", "info");
+      try {
+        const res = await apiRequest("/api/account/connect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: elements.inputEmail.value.trim(),
+            password: elements.inputPassword.value,
+          }),
+        });
+        state.account = res.account;
+        renderAccount();
+        pulseConfirm(elements.btnConnectSubmit);
+        showStatus(elements.setupStatus, `Signed in as ${res.account.email}. Ready to send approved drafts.`, "success");
+      } catch (err) {
+        showStatus(elements.setupStatus, err.message, "error");
+      } finally {
+        elements.btnConnectSubmit.disabled = false;
+        elements.btnConnectSubmit.textContent = "Verify & Connect";
+      }
+    });
+
+    elements.btnSaveDraft.addEventListener("click", async function () {
+      await saveDraftToServer({});
+      pulseConfirm(elements.btnSaveDraft);
+      showStatus(elements.globalStatus, "Saved draft edits.", "success");
+    });
+
+    elements.btnApprove.addEventListener("click", async function () {
+      await saveDraftToServer({ approved: true, status: "draft" });
+      pulseConfirm(elements.btnApprove);
+      advanceToNextPending();
+    });
+
+    elements.btnSkip.addEventListener("click", async function () {
+      await saveDraftToServer({ approved: false, status: "skipped" });
+      pulseConfirm(elements.btnSkip);
+      advanceToNextPending();
+    });
+
+    elements.btnApproveAll.addEventListener("click", async function () {
+      await saveCurrentIfDirty();
+      const data = await apiRequest("/api/draft/approve-all", { method: "POST" });
+      state.drafts = data.drafts;
+      renderSidebar();
+      renderEditor();
+      pulseConfirm(elements.btnApproveAll);
+    });
+
+    elements.btnSendApproved.addEventListener("click", async function () {
+      await saveCurrentIfDirty();
+      openConfirmModal();
+    });
+
+    elements.btnConfirmCancel.addEventListener("click", closeConfirmModal);
+
+    elements.btnConfirmSend.addEventListener("click", async function () {
+      elements.btnConfirmSend.disabled = true;
+      elements.btnConfirmSend.textContent = "Sending...";
+      try {
+        const res = await apiRequest("/api/send-approved", { method: "POST" });
+        state.drafts = res.drafts;
+        closeConfirmModal();
+        renderSidebar();
+        renderEditor();
+        showStatus(elements.globalStatus, res.message, "success");
+      } catch (err) {
+        closeConfirmModal();
+        showStatus(elements.globalStatus, err.message, "error");
+      } finally {
+        elements.btnConfirmSend.disabled = false;
+        elements.btnConfirmSend.textContent = "Send Now";
+      }
+    });
+
+    elements.btnGmailWeb.addEventListener("click", async function () {
+      await saveCurrentIfDirty();
+      const draft = state.drafts[state.selectedIndex];
+      const params = new URLSearchParams({
+        view: "cm",
+        fs: "1",
+        to: elements.fieldTo.value.trim(),
+        su: elements.fieldSubject.value,
+        body: elements.fieldBody.value,
+      });
+      await openExternalUrl(`https://mail.google.com/mail/?${params.toString()}`, "");
+      elements.moreMenu.open = false;
+      showStatus(elements.globalStatus, `Opened ${draft.dealer_name} draft in Gmail Web.`, "info");
+    });
+
+    elements.btnCopyFormatted.addEventListener("click", async function () {
+      const fullText = `Subject: ${elements.fieldSubject.value}\n\n${elements.fieldBody.value}`;
+      await navigator.clipboard.writeText(fullText);
+      elements.moreMenu.open = false;
+      showStatus(elements.globalStatus, "Copied formatted subject and message to clipboard.", "success");
+    });
+
+    elements.btnMarkSent.addEventListener("click", async function () {
+      await saveDraftToServer({ status: "sent", approved: false });
+      elements.moreMenu.open = false;
+      showStatus(elements.globalStatus, "Marked current draft as sent.", "success");
+    });
+
+    elements.btnAiReviseClose.addEventListener("click", function () {
+      finishAndClose("request_ai_edits", elements.btnAiReviseClose);
+    });
+
+    elements.btnDoneClose.addEventListener("click", function () {
+      elements.moreMenu.open = false;
+      finishAndClose("done", elements.btnDoneClose);
+    });
+
+    elements.btnCloseTop.addEventListener("click", function () {
+      finishAndClose("done", elements.btnCloseTop);
+    });
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        if (elements.confirmDialog.open) {
+          closeConfirmModal();
+        } else if (elements.moreMenu.open) {
+          elements.moreMenu.open = false;
+        }
+      }
+    });
+
+    elements.confirmDialog.addEventListener("close", function () {
+      elements.mainWorkspace.removeAttribute("inert");
+    });
+  }
+
+  async function init() {
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      document.documentElement.dataset.theme = "dark";
+    }
+    bindEvents();
+    try {
+      const data = await apiRequest("/api/state", { method: "GET" });
+      state.account = data.account;
+      state.drafts = data.drafts;
+      renderAccount();
+      renderSidebar();
+      renderEditor();
+    } catch (err) {
+      showStatus(elements.globalStatus, err.message, "error");
+    }
+    setInterval(async function () {
+      try {
+        const res = await fetch("/api/ping");
+        if (!res.ok) return;
+        const body = await res.json();
+        if (body.closing) {
+          window.close();
+        }
+      } catch (_err) {
+        return;
+      }
+    }, 2000);
+  }
+
+  init();
+})();

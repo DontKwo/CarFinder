@@ -1,5 +1,7 @@
 [buyer]
 profile_name = "sample_profile"
+buyer_name = "Sample Buyer"
+include_phone = false
 home_city = "Denver"
 home_state = "CO"
 home_zip = "80202"
