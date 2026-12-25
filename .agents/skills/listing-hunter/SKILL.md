@@ -1,0 +1,22 @@
+---
+name: listing-hunter
+description: Exhaustively discover, scrape, and verify live vehicle listings across all reachable dealers and aggregators within the buyer's drive radius with HTTP 200 URLs.
+---
+
+# Listing Hunter
+
+Search deeply and exhaustively across OEM locators, dealership websites, and aggregators inside the drive radius so no strong deal is missed.
+
+## Hard Rules
+
+- Never fabricate a VIN, stock number, dealer price, or URL.
+- Search broadly across every city and major dealer group inside `max_drive_hours` / `max_drive_miles` (new, CPO, and used when eligible), not just the closest one or two stores.
+- Every listing in `data/<profile>/listings.toml` must point to a real vehicle detail page (VDP) checked during the current run.
+- Confirm exact trim, drivetrain, and packages (avoiding misclassified lower trims or gas-only VINs).
+
+## Workflow
+
+1. Enumerate every city and brand dealership within `max_drive_hours` of `home_zip`, plus national/regional aggregators.
+2. Query OEM inventory endpoints and dealer inventory pages using `extract_web_content`, `search_web`, and `python scripts/scrape_listing.py <url>` (parses Schema.org JSON-LD `Vehicle`/`Offer` and HTML metadata).
+3. Collect all qualifying units (including competing stores stocking the same trim for negotiation leverage), recording VIN, stock number, MSRP, discount, add-ons, doc fee, mileage, colors, days on market, and URL.
+4. Run `python scripts/verify_links.py data/<profile>/listings.toml --update` to verify HTTP 200 status and detect soft-404/sold notices before scoring.

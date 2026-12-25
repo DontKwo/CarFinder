@@ -1,0 +1,3 @@
+interface:
+  display_name: "Dealer Outreach"
+  short_description: "Draft itemized OTD dealer emails, send only if authorized, and log quotes."

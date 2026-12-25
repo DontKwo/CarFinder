@@ -1,0 +1,3 @@
+interface:
+  display_name: "Listing Hunter"
+  short_description: "Scrape real dealer inventory and verify live HTTP 200 listing URLs."

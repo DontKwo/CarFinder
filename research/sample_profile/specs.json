@@ -1,0 +1,17 @@
+[
+  {
+    "id": "sample-spec-01",
+    "topic": "specs",
+    "item": "Sample Horizon Hybrid Touring AWD combined MPG",
+    "value": 37,
+    "unit": "mpg",
+    "low": 36,
+    "high": 38,
+    "kind": "published",
+    "source_name": "Sample Synthetic Spec Fixture",
+    "url": "https://example.com/sample-horizon-hybrid",
+    "retrieved": "2026-01-15",
+    "confidence": "high",
+    "assumptions": "Synthetic public test fixture only"
+  }
+]

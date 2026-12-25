@@ -1,0 +1,39 @@
+[buyer]
+profile_name = "sample_profile"
+home_city = "Denver"
+home_state = "CO"
+home_zip = "80202"
+max_drive_hours = 2.5
+max_drive_miles = 150.0
+value_of_time_usd_hr = 35.0
+travel_cost_per_mile = 0.35
+
+[scope]
+condition = "both"
+min_year = 2024
+max_year = 2026
+max_mileage = 30000
+max_otd_usd = 46000.0
+target_otd_usd = 42000.0
+annual_miles = 12000.0
+horizon_years = 5.0
+
+[financing]
+mode = "compare"
+down_payment_usd = 6000.0
+apr_credit_union = 0.059
+term_months = 60
+trade_in_credit_usd = 0.0
+
+[features]
+required = ["hybrid", "awd", "360_camera", "leather_or_synthetic"]
+preferred = ["ventilated_seats", "heated_steering_wheel", "hud", "panoramic_sunroof", "wireless_carplay"]
+
+[weights]
+tco = 0.25
+otd = 0.25
+mpg = 0.20
+interior_quality = 0.12
+cargo_space = 0.08
+features = 0.05
+distance_convenience = 0.05

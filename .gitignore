@@ -1,0 +1,28 @@
+# Personal & local search profiles (NEVER commit personal buyer data)
+data/personal/
+data/*personal*
+data/*.local.*
+data/**/.mail_account.json
+data/**/sent_log*.toml
+data/**/sent_log*.json
+research/personal/
+research/*personal*
+research/*.local.*
+out/
+*.local.*
+
+# Python & caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+.lint_cache.json
+scripts/lint_report_*.txt
+
+# Secrets & credentials
+.env
+.env.*
+.mail_account.json
+*.pem
+*.key

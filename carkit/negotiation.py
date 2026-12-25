@@ -1,0 +1,44 @@
+"""Negotiation target pricing and distance-vs-savings breakeven logic."""
+
+
+def compute_travel_cost(
+    distance_miles: float,
+    drive_hours: float,
+    cost_per_mile: float,
+    value_of_time_usd_hr: float,
+) -> float:
+    """Estimate round-trip vehicle + buyer time cost for picking up a car."""
+    roundtrip_miles = max(0.0, distance_miles) * 2.0
+    roundtrip_hours = max(0.0, drive_hours) * 2.0
+    return round(roundtrip_miles * cost_per_mile + roundtrip_hours * value_of_time_usd_hr, 2)
+
+
+def compute_negotiation_targets(
+    msrp_usd: float,
+    asking_price_usd: float,
+    addons_usd: float,
+    days_on_market: int,
+    base_discount_pct: float,
+    dom_bonus_pct: float,
+    travel_cost_usd: float,
+    is_used: bool = False,
+) -> dict[str, float]:
+    """Derive target offer, aggressive opener, walk-away price, and leverage score."""
+    anchor = asking_price_usd if is_used or msrp_usd <= 0.0 else msrp_usd
+    dom_factor = 1.0 if days_on_market >= 45 else (0.5 if days_on_market >= 21 else 0.0)
+    target_pct = max(0.0, base_discount_pct + dom_factor * dom_bonus_pct)
+    aggressive_pct = target_pct + 0.02
+
+    target_price = min(asking_price_usd, anchor * (1.0 - target_pct))
+    aggressive_price = min(target_price, anchor * (1.0 - aggressive_pct))
+    walk_away_price = asking_price_usd - max(0.0, addons_usd) * 0.5
+    savings_vs_ask = max(0.0, (asking_price_usd + addons_usd) - target_price)
+    leverage_score = min(10.0, round((target_pct * 100.0) + (2.0 if addons_usd > 0 else 0.0), 2))
+    return {
+        "target_selling_price_usd": round(target_price, 2),
+        "aggressive_offer_usd": round(aggressive_price, 2),
+        "walk_away_selling_price_usd": round(walk_away_price, 2),
+        "expected_negotiation_savings_usd": round(savings_vs_ask, 2),
+        "roundtrip_travel_cost_usd": round(travel_cost_usd, 2),
+        "leverage_score": leverage_score,
+    }

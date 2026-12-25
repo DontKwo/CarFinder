@@ -1,0 +1,12 @@
+[project]
+name = "carkit"
+version = "0.1.0"
+description = "Evidence-based car research, live inventory verification, OTD/TCO scoring, and dealer outreach toolkit for AI assistants."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+scrape = ["scrapling>=0.2", "httpx>=0.27"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

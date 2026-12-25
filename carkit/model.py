@@ -1,0 +1,304 @@
+"""Prune non-compliant vehicles with stated reasons and rank surviving deals."""
+
+from typing import Any
+
+from carkit.loan import compare_financing, compute_otd
+from carkit.negotiation import compute_negotiation_targets, compute_travel_cost
+from carkit.tco import estimate_tco
+
+
+def _quote_map(quotes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {str(quote["listing_id"]): quote for quote in quotes if quote.get("listing_id")}
+
+
+def _trim_map(trims: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {str(trim["id"]): trim for trim in trims if trim.get("id")}
+
+
+def _check_constraints(
+    listing: dict[str, Any],
+    trim: dict[str, Any] | None,
+    prefs: dict[str, Any],
+    otd_usd: float,
+    require_verified_urls: bool,
+) -> list[str]:
+    reasons: list[str] = []
+    if trim is None:
+        return [f"unknown_trim:{listing.get('trim_id', 'missing')}"]
+
+    scope = prefs.get("scope", {})
+    buyer = prefs.get("buyer", {})
+    req_features = set(prefs.get("features", {}).get("required", []))
+    trim_features = set(trim.get("features", [])) | set(listing.get("extra_features", []))
+
+    missing = sorted(req_features - trim_features)
+    for feat in missing:
+        reasons.append(f"missing_feature:{feat}")
+
+    cond = str(scope.get("condition", "both")).lower()
+    list_cond = str(listing.get("condition", "new")).lower()
+    if cond != "both" and list_cond != cond:
+        reasons.append(f"condition_mismatch:{list_cond}!={cond}")
+
+    year = int(listing.get("year", trim.get("year", 0)))
+    if year < int(scope.get("min_year", 1990)) or year > int(scope.get("max_year", 2035)):
+        reasons.append(f"year_out_of_range:{year}")
+
+    max_miles = float(scope.get("max_mileage", 200000))
+    if float(listing.get("mileage", 0)) > max_miles:
+        reasons.append(f"over_mileage:{listing.get('mileage')}")
+
+    max_hrs = float(buyer.get("max_drive_hours", 99.0))
+    if float(listing.get("drive_hours", 0.0)) > max_hrs:
+        reasons.append(f"too_far_hours:{listing.get('drive_hours')}h>{max_hrs}h")
+
+    max_dist = float(buyer.get("max_drive_miles", 9999.0))
+    if float(listing.get("distance_miles", 0.0)) > max_dist:
+        reasons.append(f"too_far_miles:{listing.get('distance_miles')}mi>{max_dist}mi")
+
+    max_otd = float(scope.get("max_otd_usd", 1e9))
+    if otd_usd > max_otd:
+        reasons.append(f"over_budget_otd:${otd_usd:,.0f}>${max_otd:,.0f}")
+
+    url = str(listing.get("url", "")).strip()
+    status = int(listing.get("url_status", 0))
+    if not url:
+        reasons.append("missing_url")
+    elif require_verified_urls and status != 200:
+        reasons.append(f"unverified_url:status={status}")
+    elif status in (404, 410) or listing.get("sold", False):
+        reasons.append(f"dead_or_sold_listing:status={status}")
+
+    return reasons
+
+
+def _evaluate_one(
+    listing: dict[str, Any],
+    trim: dict[str, Any],
+    quote: dict[str, Any] | None,
+    inp: dict[str, Any],
+) -> dict[str, Any]:
+    prefs = inp["preferences"]
+    market = inp["market"]
+    tax_cfg = market.get("tax", {})
+    fees_cfg = market.get("fees", {})
+    fuel_cfg = market.get("fuel", {})
+    neg_cfg = market.get("negotiation", {})
+    fin_cfg = prefs.get("financing", {})
+    buyer = prefs.get("buyer", {})
+    scope = prefs.get("scope", {})
+
+    tax_rate = float(tax_cfg.get("sales_tax_rate", 0.0)) + float(tax_cfg.get("motor_vehicle_tax_rate", 0.0))
+    trade_credit = float(fin_cfg.get("trade_in_credit_usd", 0.0)) if tax_cfg.get("trade_in_tax_credit", True) else 0.0
+    tax_reb_before = bool(tax_cfg.get("tax_rebates_before_tax", False))
+    reg_fees = float(fees_cfg.get("registration_first_year_usd", 0.0))
+
+    asking = float(listing.get("asking_price_usd", trim.get("msrp_usd", 0.0)))
+    msrp = float(listing.get("msrp_usd", trim.get("msrp_usd", asking)))
+    addons = float(listing.get("dealer_addons_usd", 0.0))
+    doc_fee = float(listing.get("doc_fee_usd", fees_cfg.get("doc_fee_cap_usd", 200.0)))
+    rebates = float(listing.get("rebates_usd", trim.get("oem_cash_rebate_usd", 0.0)))
+
+    if quote:
+        asking = float(quote.get("quoted_selling_price_usd", asking))
+        addons = float(quote.get("addons_usd", 0.0))
+        doc_fee = float(quote.get("doc_fee_usd", doc_fee))
+        rebates = float(quote.get("rebates_included_usd", rebates))
+
+    otd_ask = compute_otd(asking, rebates, addons, doc_fee, tax_rate, reg_fees, trade_credit, tax_reb_before)
+    if quote and quote.get("quoted_otd_usd"):
+        asking_otd_usd = float(quote["quoted_otd_usd"])
+    else:
+        asking_otd_usd = otd_ask.otd_usd
+
+    travel_cost = compute_travel_cost(
+        float(listing.get("distance_miles", 0.0)),
+        float(listing.get("drive_hours", 0.0)),
+        float(buyer.get("travel_cost_per_mile", 0.35)),
+        float(buyer.get("value_of_time_usd_hr", 40.0)),
+    )
+    is_used = str(listing.get("condition", "new")).lower() == "used"
+    base_disc = float(neg_cfg.get("target_discount_used_pct" if is_used else "target_discount_new_pct", 0.04))
+    dom_bonus = float(neg_cfg.get("high_days_on_market_bonus_pct", 0.015))
+    neg = compute_negotiation_targets(
+        msrp,
+        asking,
+        addons,
+        int(listing.get("days_on_market", 14)),
+        base_disc,
+        dom_bonus,
+        travel_cost,
+        is_used=is_used,
+    )
+    otd_target = compute_otd(
+        neg["target_selling_price_usd"], rebates, 0.0, doc_fee, tax_rate, reg_fees, trade_credit, tax_reb_before
+    )
+
+    fin = compare_financing(
+        otd_ask.otd_usd,
+        float(fin_cfg.get("down_payment_usd", 5000.0)),
+        float(fin_cfg.get("apr_credit_union", 0.06)),
+        int(fin_cfg.get("term_months", 60)),
+        promo_apr=trim.get("promo_apr"),
+        promo_term_months=trim.get("promo_term_months"),
+        promo_forfeits_rebate_usd=float(trim.get("promo_forfeits_rebate_usd", 0.0)),
+    )
+    mode = str(fin_cfg.get("mode", "compare")).lower()
+    fin_interest = 0.0 if mode == "cash" else float(fin["best_finance_interest_usd"])
+
+    fuel_key = f"{trim.get('fuel_type', 'regular')}_usd_gal"
+    fuel_price = float(fuel_cfg.get(fuel_key, fuel_cfg.get("regular_usd_gal", 4.0)))
+    extra_annual = float(fees_cfg.get("hybrid_or_ev_annual_fee_usd", 0.0))
+    tco = estimate_tco(
+        otd_ask.otd_usd,
+        fin_interest,
+        float(trim.get("mpg_combined", 35.0)),
+        float(scope.get("annual_miles", 12000.0)),
+        fuel_price,
+        extra_annual,
+        float(scope.get("horizon_years", 5.0)),
+        residual_fraction=float(trim.get("residual_5yr_frac", 0.55)),
+        msrp_or_base_usd=msrp,
+    )
+
+    preferred = set(prefs.get("features", {}).get("preferred", []))
+    trim_feats = set(trim.get("features", [])) | set(listing.get("extra_features", []))
+    pref_ratio = (len(preferred & trim_feats) / len(preferred)) if preferred else 1.0
+
+    return {
+        "listing_id": listing["id"],
+        "trim_id": trim["id"],
+        "label": f"{listing.get('year', trim.get('year'))} {trim['make']} {trim['model']} {trim['trim']}",
+        "condition": listing.get("condition", "new"),
+        "year": int(listing.get("year", trim.get("year", 0))),
+        "mileage": int(listing.get("mileage", 0)),
+        "vin": listing.get("vin", ""),
+        "stock_number": listing.get("stock_number", ""),
+        "dealer_name": listing.get("dealer_name", ""),
+        "dealer_city": listing.get("dealer_city", ""),
+        "dealer_state": listing.get("dealer_state", ""),
+        "dealer_email": listing.get("dealer_email", ""),
+        "distance_miles": float(listing.get("distance_miles", 0.0)),
+        "drive_hours": float(listing.get("drive_hours", 0.0)),
+        "exterior_color": listing.get("exterior_color", ""),
+        "interior_color": listing.get("interior_color", ""),
+        "days_on_market": int(listing.get("days_on_market", 0)),
+        "url": listing.get("url", ""),
+        "url_status": int(listing.get("url_status", 0)),
+        "has_real_quote": quote is not None,
+        "msrp_usd": round(msrp, 2),
+        "asking_price_usd": round(asking, 2),
+        "rebates_usd": round(rebates, 2),
+        "addons_usd": round(addons, 2),
+        "doc_fee_usd": round(doc_fee, 2),
+        "asking_otd_usd": round(asking_otd_usd, 2),
+        "target_otd_usd": round(otd_target.otd_usd, 2),
+        "effective_otd_plus_travel_usd": round(asking_otd_usd + travel_cost, 2),
+        "mpg_city": float(trim.get("mpg_city", 0.0)),
+        "mpg_highway": float(trim.get("mpg_highway", 0.0)),
+        "mpg_combined": float(trim.get("mpg_combined", 0.0)),
+        "cargo_behind_2nd_cuft": float(trim.get("cargo_behind_2nd_cuft", 0.0)),
+        "cargo_max_cuft": float(trim.get("cargo_max_cuft", 0.0)),
+        "interior_score": float(trim.get("interior_score", 7.0)),
+        "reliability_score": float(trim.get("reliability_score", 7.0)),
+        "preferred_feature_match": round(pref_ratio, 3),
+        "matched_preferred_features": sorted(preferred & trim_feats),
+        "missing_preferred_features": sorted(preferred - trim_feats),
+        "financing": fin,
+        "tco": tco,
+        "negotiation": neg,
+    }
+
+
+def _norm_lower_better(values: list[float], target_value: float) -> float:
+    lo, hi = min(values), max(values)
+    if hi - lo < 1e-9:
+        return 1.0
+    return (hi - target_value) / (hi - lo)
+
+
+def _norm_higher_better(values: list[float], target_value: float) -> float:
+    lo, hi = min(values), max(values)
+    if hi - lo < 1e-9:
+        return 1.0
+    return (target_value - lo) / (hi - lo)
+
+
+def _apply_composite_scores(kept: list[dict[str, Any]], prefs: dict[str, Any]) -> None:
+    if not kept:
+        return
+    weights = prefs.get("weights", {})
+    tco_vals = [cand["tco"]["net_tco_usd"] + cand["negotiation"]["roundtrip_travel_cost_usd"] for cand in kept]
+    otd_vals = [cand["effective_otd_plus_travel_usd"] for cand in kept]
+    mpg_vals = [cand["mpg_combined"] for cand in kept]
+    int_vals = [cand["interior_score"] for cand in kept]
+    cargo_vals = [cand["cargo_behind_2nd_cuft"] for cand in kept]
+    feat_vals = [cand["preferred_feature_match"] for cand in kept]
+    dist_vals = [cand["drive_hours"] for cand in kept]
+
+    for cand in kept:
+        net_cost = cand["tco"]["net_tco_usd"] + cand["negotiation"]["roundtrip_travel_cost_usd"]
+        score = (
+            float(weights.get("tco", 0.25)) * _norm_lower_better(tco_vals, net_cost)
+            + float(weights.get("otd", 0.25)) * _norm_lower_better(otd_vals, cand["effective_otd_plus_travel_usd"])
+            + float(weights.get("mpg", 0.20)) * _norm_higher_better(mpg_vals, cand["mpg_combined"])
+            + float(weights.get("interior_quality", 0.10)) * _norm_higher_better(int_vals, cand["interior_score"])
+            + float(weights.get("cargo_space", 0.08)) * _norm_higher_better(cargo_vals, cand["cargo_behind_2nd_cuft"])
+            + float(weights.get("features", 0.07)) * _norm_higher_better(feat_vals, cand["preferred_feature_match"])
+            + float(weights.get("distance_convenience", 0.05)) * _norm_lower_better(dist_vals, cand["drive_hours"])
+        )
+        cand["composite_score"] = round(score * 100.0, 2)
+
+    kept.sort(key=lambda item: (-item["composite_score"], item["effective_otd_plus_travel_usd"]))
+    for idx, item in enumerate(kept, start=1):
+        item["rank"] = idx
+
+
+def score_listings(inp: dict[str, Any], require_verified_urls: bool = False) -> dict[str, Any]:
+    """Prune ineligible listings and rank surviving candidates."""
+    trims = _trim_map(inp.get("trims", []))
+    quotes = _quote_map(inp.get("quotes", []))
+    prefs = inp["preferences"]
+
+    kept: list[dict[str, Any]] = []
+    pruned: list[dict[str, Any]] = []
+
+    for listing in inp.get("listings", []):
+        trim = trims.get(str(listing.get("trim_id", "")))
+        quote = quotes.get(str(listing.get("id", "")))
+        if trim is None:
+            pruned.append(
+                {
+                    "listing_id": listing.get("id", "unknown"),
+                    "label": str(listing.get("trim_id", "unknown")),
+                    "url": listing.get("url", ""),
+                    "reasons": [f"unknown_trim:{listing.get('trim_id', 'missing')}"],
+                }
+            )
+            continue
+
+        evaluated = _evaluate_one(listing, trim, quote, inp)
+        reasons = _check_constraints(listing, trim, prefs, evaluated["asking_otd_usd"], require_verified_urls)
+        if reasons:
+            pruned.append(
+                {
+                    "listing_id": evaluated["listing_id"],
+                    "label": evaluated["label"],
+                    "dealer_name": evaluated["dealer_name"],
+                    "asking_otd_usd": evaluated["asking_otd_usd"],
+                    "url": evaluated["url"],
+                    "reasons": reasons,
+                }
+            )
+        else:
+            kept.append(evaluated)
+
+    _apply_composite_scores(kept, prefs)
+    return {
+        "profile_name": inp.get("profile_name", "profile"),
+        "case": inp.get("case", "v"),
+        "kept_count": len(kept),
+        "pruned_count": len(pruned),
+        "kept": kept,
+        "pruned": pruned,
+    }

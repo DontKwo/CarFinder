@@ -1,0 +1,77 @@
+# CarFinder Automation Plan & Architecture
+
+This document defines the end-to-end system so any user can hand this repository to an AI and say `"help me find my new car"` for new or used vehicles, with specified or open-ended preferences.
+
+## 1. End-to-End Pipeline
+
+```text
+User Prompt ("help me find my new car")
+  |
+  v
+[1] car-intake         -> Interactive make-or-break Q&A -> preferences.toml + market.toml
+  |
+  v
+[2] car-research       -> OEM specs, EPA MPG, IIHS/NHTSA, rebates, local tax -> trims.toml + research/*.json
+  |
+  v
+[3] listing-hunter     -> Scrape OEM/dealer/aggregator inventory + HTTP 200 check -> listings.toml
+  |
+  v
+[4] deal-analyzer      -> python -m carkit data/<profile> -> Prune log, OTD, TCO, negotiation targets, report.md
+  |
+  v
+[5] dealer-outreach    -> Draft itemized OTD quote emails -> Optional authorized SMTP send -> Track quotes.toml
+```
+
+## 2. How the AI Handles Any Buyer Scenario
+
+### New vs Used vs Mixed Search
+- New cars: match exact model year + trim + factory packages against OEM configurators and dealer stock, applying manufacturer cash rebates and promo APRs.
+- Used / CPO cars: apply mileage caps, accident/title filters, warranty remaining, and age-adjusted depreciation; verify vehicle history availability and trim equipment (avoiding base trims mislabeled by dealer aggregators).
+- Open-ended buyers ("I want a reliable hybrid under $40k"): AI uses `car-intake` to ask targeted make-or-break questions (body style, AWD need, must-have tech, location, max drive hours, cash vs finance) and proposes 3 to 5 evidence-backed candidates before scraping listings.
+
+### Make-or-Break Question Policy
+Ask the user only when an unstated preference changes pruning or tax math:
+1. Home ZIP/city and max drive time or distance willing to travel for a better deal.
+2. New, used/CPO, or both; hard ceiling on OTD price or monthly payment.
+3. Non-negotiable features (AWD, 360 camera, leather/leatherette, towing, third row, ventilated seats, CarPlay/Android Auto).
+4. Payment method (cash vs finance down payment, term, pre-approved APR) and whether a trade-in is involved.
+5. Annual mileage and ownership horizon (years) so TCO weights MPG accurately.
+
+## 3. Data Integrity & Anti-Hallucination Controls
+
+1. Every numeric claim in `research/<profile>/*.json` carries `kind` (`quote`, `published`, `listing`, `estimate`), `source_name`, `url`, `retrieved` (ISO date), and `confidence`.
+2. `carkit` rejects or flags `listings.toml` entries missing `url`, `vin` or `stock_number`, or `verified_http_status == 200`.
+3. `scripts/verify_links.py` checks every URL for HTTP 200 and scans page text for soft-404 markers (`"no longer available"`, `"vehicle has been sold"`, `"page not found"`).
+4. `scripts/scrape_listing.py` extracts Schema.org JSON-LD (`Vehicle`, `Car`, `Offer`, `Product`) and structural HTML via `scrapling` (when available) or stdlib fallback so prices and VINs come directly from page markup.
+
+## 4. Analytical Model (`carkit`)
+
+### Hard Pruning (With Explicit Reasons)
+Every listing is checked against `preferences.toml` and `trims.toml`:
+- `missing_feature`: listing trim lacks a required feature (e.g., `360_camera` or `awd`).
+- `over_budget_otd`: computed OTD exceeds `max_otd_usd`.
+- `too_far`: dealer drive hours exceed `max_drive_hours` or miles exceed `max_drive_miles`.
+- `over_mileage` / `year_out_of_range`: fails used-car bounds.
+- `unverified_listing`: `url_status != 200` or flagged sold/stale.
+
+### Scoring & Net Value Math
+For surviving listings, `carkit` calculates:
+- **Exact OTD**: `asking_price - oem_rebates + dealer_addons + doc_fee + taxable_fees_tax + non_taxable_reg_fees`.
+- **Target Negotiation OTD**: estimates realistic discount from days-on-market, local stock depth, and `market_discount_pct` (`{v, lo, hi}`), minus `travel_cost` (`2 * miles * per_mile_cost + 2 * drive_hours * value_of_time_usd_hr`).
+- **Ownership TCO (`horizon_years`)**: `effective_otd + finance_interest + fuel_cost(mpg, annual_miles, fuel_price) + insurance_delta + maintenance_delta - expected_resale`.
+- **Composite Score**: normalized weighted rank combining Net Effective Cost (TCO + distance hassle), MPG efficiency, Cargo/Space fit, Interior/Feature quality, and Deal Leverage.
+
+### Sensitivity & Run-to-Run Diff
+Each run copies previous `out/<profile>/results.json` to `results.prev.json` and reports rank/price changes plus one-at-a-time sensitivity swings (fuel price, annual miles, achieved dealer discount, loan APR, ownership horizon).
+
+## 5. Automated Dealer Outreach & Reply Loop
+
+1. `carkit` writes itemized OTD quote request drafts under `out/<profile>/outreach_drafts/` as `.txt` previews, `.eml` one-click mail files, and `.json` records. Users can ask for more drafts (`--top N` / `--all-drafts`) or ask the AI to rewrite any draft.
+2. `scripts/mail_manager.py` provides a single-command email sign-in (`connect`, auto-detecting Gmail/Outlook/Yahoo/iCloud into a gitignored `.mail_account.json`), numbered draft listing/editing (`list`, `show`, `edit`), and approval-gated sending (`send --pick ...` requires per-email approval unless `--approve-all` is explicitly granted).
+3. `scripts/mail_manager.py check-replies` monitors the connected inbox for dealer replies, extracts quoted OTD/selling/doc/add-on numbers into `data/<profile>/quotes.toml`, and flags threads needing follow-up so `python -m carkit` re-ranks using hard dealer quotes.
+
+## Related Documentation
+
+- [Project Overview](../README.md)
+- [Data Schema Reference](DATA_SCHEMA.md)
