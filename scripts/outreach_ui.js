@@ -60,6 +60,7 @@
     const accountPill = createNode("span", { class: "account-pill", id: "account-pill", "data-connected": "false" }, [accountPillText]);
 
     const btnToggleContact = makeButton("btn-toggle-contact", "Contact Info", "Edit your name, email, and phone used for forms", "ui-btn-subtle", "frequent");
+    const btnInspectAllForms = makeButton("btn-inspect-all-forms", "Inspect All Forms", "Check all dealer contact forms in the background for required fields and character limits", "ui-btn-subtle", "rare");
     const btnToggleSetup = makeButton("btn-toggle-setup", "Email Setup", "Open or hide email account setup", "ui-btn-subtle", "frequent");
     const btnTheme = makeButton("btn-theme", "Theme", "Switch light or dark theme", "", "frequent");
     const btnCloseTop = makeButton("btn-close-top", "Done & Close", "Close review window and return to assistant", "", "frequent");
@@ -69,14 +70,14 @@
         createNode("h1", { text: "Quote Email Review" }),
         accountPill,
       ]),
-      createNode("div", { class: "topbar-actions" }, [btnToggleContact, btnToggleSetup, btnTheme, btnCloseTop]),
+      createNode("div", { class: "topbar-actions" }, [btnInspectAllForms, btnToggleContact, btnToggleSetup, btnTheme, btnCloseTop]),
     ]);
 
     const btnHideContact = makeButton("btn-hide-contact", "Hide Contact Info", "Collapse your contact details panel", "", "frequent");
     const inputFirstName = createNode("input", { id: "input-first-name", type: "text", placeholder: "First name" });
     const inputLastName = createNode("input", { id: "input-last-name", type: "text", placeholder: "Last name" });
     const inputContactEmail = createNode("input", { id: "input-contact-email", type: "email", placeholder: "Reply email for dealer forms" });
-    const inputContactPhone = createNode("input", { id: "input-contact-phone", type: "tel", placeholder: "Optional phone number" });
+    const inputContactPhone = createNode("input", { id: "input-contact-phone", type: "tel", placeholder: "Needed only if dealer requires *Phone" });
     const btnSaveContact = makeButton("btn-save-contact", "Save Contact Info", "Save your name, email, and phone for form fills and message signoffs", "ui-btn-primary", "frequent", "submit");
     const contactStatus = createNode("div", { class: "status-banner", id: "contact-status", role: "status", hidden: true });
 
@@ -84,7 +85,7 @@
       createNode("div", { class: "field-group" }, [createNode("label", { for: "input-first-name", text: "First Name" }), inputFirstName]),
       createNode("div", { class: "field-group" }, [createNode("label", { for: "input-last-name", text: "Last Name" }), inputLastName]),
       createNode("div", { class: "field-group" }, [createNode("label", { for: "input-contact-email", text: "Your Reply Email (For Forms)" }), inputContactEmail]),
-      createNode("div", { class: "field-group" }, [createNode("label", { for: "input-contact-phone", text: "Phone Number (Optional)" }), inputContactPhone]),
+      createNode("div", { class: "field-group" }, [createNode("label", { for: "input-contact-phone", text: "Phone Number (If Form Requires *Phone)" }), inputContactPhone]),
       createNode("div", {}, [btnSaveContact]),
     ]);
 
@@ -227,8 +228,8 @@
     });
     const btnFillForm = makeButton(
       "btn-fill-form",
-      "Fill Contact Form in Browser",
-      "Open the contact form in your browser and auto-fill the boxes shown below",
+      "Verify & Fill Form in Browser",
+      "Review every field mapping in-app before opening Chrome and filling this contact form",
       "ui-btn-primary",
       "rare"
     );
@@ -320,18 +321,49 @@
       createNode("div", { class: "modal-actions" }, [btnConfirmCancel, btnConfirmSend]),
     ]);
 
+    const mappingTitle = createNode("h3", { id: "mapping-title", text: "Verify Contact Form Field Mapping" });
+    const mappingDesc = createNode("p", { class: "setup-intro", id: "mapping-desc" });
+    const inputMappingPhone = createNode("input", {
+      id: "input-mapping-phone",
+      type: "tel",
+      placeholder: "Enter phone number required by this dealer form",
+    });
+    const btnMappingSavePhone = makeButton("btn-mapping-save-phone", "Save Phone", "Save phone number and re-check fields", "ui-btn-primary", "frequent");
+    const mappingPhoneBox = createNode("div", { class: "mapping-phone-fix", id: "mapping-phone-box", hidden: true }, [
+      createNode("label", { for: "input-mapping-phone", text: "This dealer marks Phone as required (*Phone). Add a number to continue:" }),
+      createNode("div", { class: "mapping-phone-row" }, [inputMappingPhone, btnMappingSavePhone]),
+    ]);
+    const mappingTable = createNode("div", { class: "mapping-table", id: "mapping-table" });
+    const btnMappingCancel = makeButton("btn-mapping-cancel", "Back to Edits", "Cancel and edit draft or contact details", "", "frequent");
+    const btnMappingApproveFill = makeButton(
+      "btn-mapping-approve-fill",
+      "Approve & Fill in Browser",
+      "Open this dealer contact form in Chrome and fill the exact fields shown above",
+      "ui-btn-primary",
+      "rare"
+    );
+    const mappingDialog = createNode("dialog", { class: "confirm-dialog mapping-dialog ui-mask-reveal", id: "mapping-dialog", "aria-labelledby": "mapping-title" }, [
+      mappingTitle,
+      mappingDesc,
+      mappingPhoneBox,
+      mappingTable,
+      createNode("div", { class: "modal-actions" }, [btnMappingCancel, btnMappingApproveFill]),
+    ]);
+
     root.appendChild(topbar);
     root.appendChild(contactWrap);
     root.appendChild(setupWrap);
     root.appendChild(mainWorkspace);
     root.appendChild(footerBar);
     root.appendChild(confirmDialog);
+    root.appendChild(mappingDialog);
 
     return {
       appShell: root,
       mainWorkspace: mainWorkspace,
       accountPill: accountPill,
       accountPillText: accountPillText,
+      btnInspectAllForms: btnInspectAllForms,
       btnToggleContact: btnToggleContact,
       btnHideContact: btnHideContact,
       contactWrap: contactWrap,
@@ -391,6 +423,15 @@
       confirmList: confirmList,
       btnConfirmCancel: btnConfirmCancel,
       btnConfirmSend: btnConfirmSend,
+      mappingDialog: mappingDialog,
+      mappingTitle: mappingTitle,
+      mappingDesc: mappingDesc,
+      mappingPhoneBox: mappingPhoneBox,
+      inputMappingPhone: inputMappingPhone,
+      btnMappingSavePhone: btnMappingSavePhone,
+      mappingTable: mappingTable,
+      btnMappingCancel: btnMappingCancel,
+      btnMappingApproveFill: btnMappingApproveFill,
     };
   }
 
@@ -471,6 +512,7 @@
   function renderAccount() {
     const emailMode = hasEmailRecipients();
     elements.btnToggleSetup.hidden = !emailMode;
+    elements.btnInspectAllForms.hidden = emailMode;
 
     if (!emailMode) {
       elements.accountPill.dataset.connected = "true";
@@ -621,9 +663,34 @@
     state.dirty = false;
   }
 
+  function formCacheKey(draft) {
+    const contactSig = `${state.contact.first_name}|${state.contact.last_name}|${state.contact.email}|${state.contact.phone}|${(draft.body || "").length}`;
+    return `${draft.listing_id}:${contactSig}`;
+  }
+
+  function formatRowLimitMeta(item) {
+    const parts = [];
+    if (item.required) parts.push("Required");
+    if (item.max_length && Number(item.max_length) > 0) {
+      parts.push(`${item.char_count || 0} / ${item.max_length} chars`);
+    } else if (item.char_count) {
+      parts.push(`${item.char_count} chars`);
+    }
+    if (item.adjusted_for_limit) parts.push("Shortened to fit");
+    return parts.join(" · ");
+  }
+
   function renderFormPreviewData(preview) {
-    elements.formBadge.textContent = preview.badge || "Form Detected";
-    elements.formBadge.dataset.state = preview.has_captcha ? "revise" : "approved";
+    const hasMissing = Array.isArray(preview.missing_required_fields) && preview.missing_required_fields.length > 0;
+    const hasAdjusted = Array.isArray(preview.adjusted_fields) && preview.adjusted_fields.length > 0;
+    let badgeText = preview.badge || "Form Detected";
+    if (hasMissing) {
+      badgeText += ` · Needs ${preview.missing_required_fields.join(", ")}`;
+    } else if (hasAdjusted) {
+      badgeText += " · Fit to limit";
+    }
+    elements.formBadge.textContent = badgeText;
+    elements.formBadge.dataset.state = (hasMissing || preview.has_captcha) ? "revise" : "approved";
     if (preview.form_url) {
       elements.formUrlLink.href = preview.form_url;
       elements.formUrlLink.hidden = false;
@@ -633,23 +700,49 @@
     elements.formNote.textContent = preview.note || "";
     elements.formPreviewGrid.textContent = "";
     (preview.fields || []).forEach(function (item) {
-      const keyNode = createNode("span", { class: "form-field-key", text: item.label || item.name });
+      const boxLabel = item.box_name || item.label || item.name;
+      const limitMeta = formatRowLimitMeta(item);
+      const keyText = limitMeta ? `${boxLabel} (${limitMeta})` : boxLabel;
+      const keyNode = createNode("span", {
+        class: "form-field-key",
+        "data-missing": String(Boolean(item.missing_required)),
+        text: keyText,
+      });
       let displayVal = String(item.value || "");
       if (item.role === "message" && displayVal.length > 140) {
-        displayVal = `${displayVal.slice(0, 140).replace(/\s+/g, " ")}... (full Formatted Message below)`;
+        displayVal = `${displayVal.slice(0, 140).replace(/\s+/g, " ")}... (click Verify & Fill Form to inspect full text)`;
       }
-      const valNode = createNode("span", { class: "form-field-val", text: displayVal });
+      const valNode = createNode("span", {
+        class: "form-field-val",
+        "data-missing": String(Boolean(item.missing_required)),
+        text: displayVal,
+      });
       elements.formPreviewGrid.appendChild(keyNode);
       elements.formPreviewGrid.appendChild(valNode);
     });
     elements.btnFillForm.disabled = !preview.form_url;
   }
 
+  async function inspectDraftForm(index) {
+    const draft = state.drafts[index];
+    if (!draft) return null;
+    const key = formCacheKey(draft);
+    if (state.formPreviews[key]) {
+      return state.formPreviews[key];
+    }
+    const data = await apiRequest("/api/form/inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ index: index }),
+    });
+    state.formPreviews[key] = data.form_preview;
+    return data.form_preview;
+  }
+
   async function loadAndRenderFormPreview(index) {
     const draft = state.drafts[index];
     if (!draft) return;
-    const contactSig = `${state.contact.first_name}|${state.contact.last_name}|${state.contact.email}|${state.contact.phone}|${draft.body.length}`;
-    const cacheKey = `${draft.listing_id}:${contactSig}`;
+    const cacheKey = formCacheKey(draft);
     if (state.formPreviews[cacheKey]) {
       renderFormPreviewData(state.formPreviews[cacheKey]);
       return;
@@ -658,17 +751,51 @@
     elements.formNote.textContent = "Inspecting dealer contact page for form boxes...";
     elements.formPreviewGrid.textContent = "";
     try {
-      const data = await apiRequest("/api/form/inspect", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ index: index }),
-      });
-      if (state.selectedIndex !== index) return;
-      state.formPreviews[cacheKey] = data.form_preview;
-      renderFormPreviewData(data.form_preview);
+      const preview = await inspectDraftForm(index);
+      if (state.selectedIndex !== index || !preview) return;
+      renderFormPreviewData(preview);
     } catch (err) {
       elements.formBadge.textContent = "Form Ready";
       elements.formNote.textContent = err.message || "Click Open Form Page to inspect in your browser.";
+    }
+  }
+
+  async function inspectAllFormsInBackground(manualTrigger) {
+    if (hasEmailRecipients()) return;
+    if (manualTrigger) {
+      elements.btnInspectAllForms.disabled = true;
+      elements.btnInspectAllForms.textContent = "Inspecting...";
+      showStatus(elements.globalStatus, "Checking all dealer contact forms in the background for required fields and character limits...", "info");
+    }
+    try {
+      const data = await apiRequest("/api/form/inspect-all", { method: "POST", body: "{}" });
+      const results = data.results || {};
+      state.drafts.forEach(function (draft) {
+        const lid = draft.listing_id;
+        if (results[lid]) {
+          state.formPreviews[formCacheKey(draft)] = results[lid];
+        }
+      });
+      const current = state.drafts[state.selectedIndex];
+      if (current && !(current.to_email || "").trim()) {
+        const key = formCacheKey(current);
+        if (state.formPreviews[key]) {
+          renderFormPreviewData(state.formPreviews[key]);
+        }
+      }
+      if (manualTrigger && data.summary) {
+        const s = data.summary;
+        const msg = `Checked ${s.checked} dealer forms: ${s.ready} ready, ${s.needs_phone} require Phone, ${s.shortened} compacted to fit dealer comment limits.`;
+        showStatus(elements.globalStatus, msg, s.needs_phone > 0 ? "info" : "success");
+        pulseConfirm(elements.btnInspectAllForms);
+      }
+    } catch (err) {
+      if (manualTrigger) {
+        showStatus(elements.globalStatus, err.message || "Form inspection failed.", "error");
+      }
+    } finally {
+      elements.btnInspectAllForms.disabled = false;
+      elements.btnInspectAllForms.textContent = "Inspect All Forms";
     }
   }
 
@@ -782,6 +909,62 @@
   function closeConfirmModal() {
     if (elements.confirmDialog.open) {
       elements.confirmDialog.close();
+    }
+    elements.mainWorkspace.removeAttribute("inert");
+  }
+
+  function renderMappingModalContent(draft, preview) {
+    elements.mappingTitle.textContent = `Verify Form Mapping: ${draft.dealer_name || draft.listing_id}`;
+    const missingReq = Array.isArray(preview.missing_required_fields) ? preview.missing_required_fields : [];
+    const needsPhone = missingReq.some(function (m) {
+      return m.toLowerCase().includes("phone");
+    });
+    elements.mappingDesc.textContent = preview.note || "Review every detected box and value below before opening Chrome.";
+    elements.mappingPhoneBox.hidden = !needsPhone;
+    elements.inputMappingPhone.value = state.contact.phone || "";
+    elements.mappingTable.textContent = "";
+    (preview.fields || []).forEach(function (item) {
+      const metaText = formatRowLimitMeta(item) || "Optional";
+      const row = createNode("div", { class: "mapping-row", "data-missing": String(Boolean(item.missing_required)) }, [
+        createNode("div", { class: "mapping-row-head" }, [
+          createNode("span", { class: "mapping-box-label", text: `Box: ${item.box_name || item.label || item.name}` }),
+          createNode("span", { class: "mapping-meta", text: metaText }),
+        ]),
+        createNode("div", { class: "mapping-value", text: item.value || "" }),
+      ]);
+      elements.mappingTable.appendChild(row);
+    });
+    elements.btnMappingApproveFill.disabled = Boolean(missingReq.length > 0 || !preview.form_url);
+  }
+
+  async function openMappingModal() {
+    await saveCurrentIfDirty();
+    const draft = state.drafts[state.selectedIndex];
+    if (!draft) return;
+    elements.mappingTitle.textContent = `Checking Form: ${draft.dealer_name || draft.listing_id}`;
+    elements.mappingDesc.textContent = "Inspecting detected form boxes and character limits...";
+    elements.mappingPhoneBox.hidden = true;
+    elements.mappingTable.textContent = "";
+    elements.btnMappingApproveFill.disabled = true;
+    elements.mainWorkspace.setAttribute("inert", "");
+    elements.mappingDialog.showModal();
+    try {
+      const preview = await inspectDraftForm(state.selectedIndex);
+      if (!preview) throw new Error("Unable to inspect this dealer form.");
+      renderFormPreviewData(preview);
+      renderMappingModalContent(draft, preview);
+      if (!elements.mappingPhoneBox.hidden) {
+        elements.inputMappingPhone.focus();
+      }
+    } catch (err) {
+      elements.mappingDesc.textContent = err.message || "Form check failed.";
+      elements.btnMappingApproveFill.disabled = false;
+    }
+  }
+
+  function closeMappingModal() {
+    if (elements.mappingDialog.open) {
+      elements.mappingDialog.close();
     }
     elements.mainWorkspace.removeAttribute("inert");
   }
@@ -906,7 +1089,53 @@
       }
     }
 
-    elements.btnFillForm.addEventListener("click", fillCurrentDraftInBrowser);
+    elements.btnFillForm.addEventListener("click", openMappingModal);
+
+    elements.btnInspectAllForms.addEventListener("click", function () {
+      inspectAllFormsInBackground(true);
+    });
+
+    elements.btnMappingCancel.addEventListener("click", closeMappingModal);
+
+    elements.btnMappingSavePhone.addEventListener("click", async function () {
+      const phone = elements.inputMappingPhone.value.trim();
+      if (!phone) {
+        elements.inputMappingPhone.focus();
+        return;
+      }
+      elements.btnMappingSavePhone.disabled = true;
+      try {
+        const res = await apiRequest("/api/contact/update", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            first_name: state.contact.first_name,
+            last_name: state.contact.last_name,
+            email: state.contact.email,
+            phone: phone,
+          }),
+        });
+        state.contact = res.contact;
+        state.drafts = res.drafts;
+        state.formPreviews = {};
+        renderContactFields();
+        renderSidebar();
+        renderEditor();
+        const preview = await inspectDraftForm(state.selectedIndex);
+        if (preview) {
+          renderFormPreviewData(preview);
+          renderMappingModalContent(state.drafts[state.selectedIndex], preview);
+        }
+      } finally {
+        elements.btnMappingSavePhone.disabled = false;
+      }
+    });
+
+    elements.btnMappingApproveFill.addEventListener("click", async function () {
+      closeMappingModal();
+      await saveDraftToServer({ approved: true, status: "draft" });
+      await fillCurrentDraftInBrowser();
+    });
 
     elements.btnToggleSetup.addEventListener("click", function () {
       toggleSetupDrawer();
@@ -1010,11 +1239,11 @@
     elements.btnApprove.addEventListener("click", async function () {
       const current = state.drafts[state.selectedIndex];
       const isFormOnly = current && !(elements.fieldTo.value || "").trim();
-      await saveDraftToServer({ approved: true, status: "draft" });
-      pulseConfirm(elements.btnApprove);
       if (isFormOnly) {
-        await fillCurrentDraftInBrowser();
+        await openMappingModal();
       } else {
+        await saveDraftToServer({ approved: true, status: "draft" });
+        pulseConfirm(elements.btnApprove);
         advanceToNextPending();
       }
     });
@@ -1117,7 +1346,9 @@
 
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
-        if (elements.confirmDialog.open) {
+        if (elements.mappingDialog.open) {
+          closeMappingModal();
+        } else if (elements.confirmDialog.open) {
           closeConfirmModal();
         } else if (elements.moreDrawerWrap.dataset.open === "true") {
           toggleMoreMenu(false);
@@ -1126,6 +1357,10 @@
     });
 
     elements.confirmDialog.addEventListener("close", function () {
+      elements.mainWorkspace.removeAttribute("inert");
+    });
+
+    elements.mappingDialog.addEventListener("close", function () {
       elements.mainWorkspace.removeAttribute("inert");
     });
   }
@@ -1161,6 +1396,9 @@
       renderAccount();
       renderSidebar();
       renderEditor();
+      if (!hasEmailRecipients()) {
+        inspectAllFormsInBackground(false);
+      }
     } catch (err) {
       showStatus(elements.globalStatus, err.message, "error");
     }

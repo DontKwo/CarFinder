@@ -12,7 +12,7 @@ from carkit.inputs import load_profile, resolved_inputs
 from carkit.model import score_listings
 from carkit.negotiation import compute_negotiation_targets
 from carkit.report import write_outreach_drafts
-from scripts.form_helper import parse_html_form_fields
+from scripts.form_helper import compact_message_for_limit, parse_html_form_fields
 from scripts.mail_manager import (
     _create_review_server,
     _send_selected_drafts,
@@ -349,9 +349,77 @@ class ScriptTests(unittest.TestCase):
                 roles = {f["role"]: f["value"] for f in payload2["form_preview"]["fields"]}
                 self.assertEqual(roles["email"], "sam@example.com")
                 self.assertIn("Sam Kim", roles["message"])
+
+                req3 = urllib.request.Request(f"{base}/api/form/inspect-all", data=b"{}", method="POST")
+                with (
+                    patch("scripts.form_helper._fetch_html_cached", return_value=sample_form),
+                    urllib.request.urlopen(req3, timeout=5) as resp3,
+                ):
+                    payload3 = json.loads(resp3.read().decode("utf-8"))
+                self.assertEqual(payload3["summary"]["checked"], 1)
+                self.assertIn("d1", payload3["results"])
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_form_maxlength_compaction_required_phone_and_role_disambiguation(self) -> None:
+        long_body = (
+            "Hello Sample Kia Internet Sales Team,\n\n"
+            "I am interested in 3 vehicles in your inventory:\n\n"
+            "1. 2027 Kia Sportage Hybrid SX-Prestige AWD (VIN: 111AAA111AAA11111, Stock #: K101)\n"
+            "   Listing: https://www.example.com/viewdetails/new/111aaa111aaa11111/2027-kia-sportage-hybrid\n"
+            "2. 2027 Kia Sportage Hybrid SX-Prestige AWD (VIN: 222BBB222BBB22222, Stock #: K102)\n"
+            "   Listing: https://www.example.com/viewdetails/new/222bbb222bbb22222/2027-kia-sportage-hybrid\n"
+            "3. 2027 Kia Sportage Hybrid SX-Prestige AWD (VIN: 333CCC333CCC33333, Stock #: K103)\n"
+            "   Listing: https://www.example.com/viewdetails/new/333ccc333ccc33333/2027-kia-sportage-hybrid\n\n"
+            "For each vehicle, please send selling price, rebates, doc fee, add-ons, and tax/reg for ZIP 98029.\n\n"
+            "Best,\nAlex Buyer\n"
+        )
+        draft = {
+            "listing_id": "d_long",
+            "dealer_name": "Sample Kia",
+            "vins": ["111AAA111AAA11111", "222BBB222BBB22222", "333CCC333CCC33333"],
+            "buyer_name": "Alex Buyer",
+            "buyer_zip": "98029",
+            "body": long_body,
+        }
+        contact = {
+            "first_name": "Alex",
+            "last_name": "Buyer",
+            "email": "alex@example.com",
+            "phone": "",
+            "home_zip": "98029",
+        }
+        compacted, changed = compact_message_for_limit(long_body, draft, 500, contact)
+        self.assertTrue(changed)
+        self.assertLessEqual(len(compacted), 500)
+        self.assertIn("111AAA111AAA11111", compacted)
+        self.assertIn("333CCC333CCC33333", compacted)
+        self.assertIn("Alex Buyer", compacted)
+
+        dealer_html = """<!doctype html><html><body><form>
+          <input type="text" id="contactname" placeholder="Contact Name">
+          <input type="text" id="FirstName" name="FirstName" placeholder="First Name*" maxlength="120" required>
+          <input type="text" id="LastName" name="LastName" placeholder="Last Name*" maxlength="120" required>
+          <input type="email" id="Email" name="Email" placeholder="Email Address*" required>
+          <input type="tel" id="Phone" name="Phone" placeholder="*Phone" required>
+          <input type="tel" id="Zip" name="Zip" placeholder="*Zip Code" required>
+          <textarea id="Comments" name="Comments" maxlength="500"></textarea>
+          <input type="text" id="ui_state" name="ui_state">
+        </form></body></html>"""
+        parsed = parse_html_form_fields(dealer_html, "https://dealer.example.com/contactus.aspx", draft, contact)
+        roles = [r["role"] for r in parsed["fields"]]
+        self.assertNotIn("full_name", roles)
+        self.assertEqual(roles, ["first_name", "last_name", "email", "phone", "zip", "message"])
+        by_role = {r["role"]: r for r in parsed["fields"]}
+        self.assertEqual(by_role["zip"]["value"], "98029")
+        self.assertEqual(by_role["email"]["value"], "alex@example.com")
+        self.assertTrue(by_role["phone"]["missing_required"])
+        self.assertIn("Phone", parsed["missing_required_fields"])
+        self.assertFalse(parsed["ready_to_fill"])
+        self.assertLessEqual(by_role["message"]["char_count"], 500)
+        self.assertTrue(by_role["message"]["adjusted_for_limit"])
+        self.assertEqual(parsed["over_limit_fields"], [])
 
 
 if __name__ == "__main__":

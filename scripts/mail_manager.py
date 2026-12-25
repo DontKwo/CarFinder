@@ -29,6 +29,7 @@ from typing import Any
 _form_helper = importlib.import_module("scripts.form_helper" if __package__ == "scripts" else "form_helper")
 fill_contact_form_in_browser = _form_helper.fill_contact_form_in_browser
 find_chromium_executable = _form_helper.find_chromium_executable
+inspect_all_contact_forms = _form_helper.inspect_all_contact_forms
 inspect_contact_form = _form_helper.inspect_contact_form
 resolve_form_url = _form_helper.resolve_form_url
 
@@ -632,6 +633,14 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     self._send_json(HTTPStatus.OK, {"form_preview": preview})
                     return
 
+                if route == "/api/form/inspect-all":
+                    with lock:
+                        drafts = [item[1] for item in load_drafts(drafts_dir)]
+                        contact = load_contact_profile(profile_dir)
+                    batch = inspect_all_contact_forms(drafts, contact)
+                    self._send_json(HTTPStatus.OK, batch)
+                    return
+
                 if route == "/api/form/fill":
                     with lock:
                         drafts = load_drafts(drafts_dir)
@@ -656,6 +665,7 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                         raise ValueError("No approved contact-form dealers selected.")
                     browser_exe = find_chromium_executable()
                     filled_dealers = []
+                    missing_notes = []
                     for form_draft in approved_forms:
                         target_url = resolve_form_url(form_draft)
                         if not target_url.startswith("https://"):
@@ -664,10 +674,14 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                         filled_dealers.append(
                             f"{form_draft.get('dealer_name', 'Dealer')} ({len(res.get('filled_fields', []))} boxes)"
                         )
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {"message": f"Opened and pre-filled {len(filled_dealers)} form(s): {', '.join(filled_dealers)}."},
-                    )
+                        if res.get("missing_required"):
+                            missing_notes.append(
+                                f"{form_draft.get('dealer_name', 'Dealer')}: needs {', '.join(res['missing_required'])}"
+                            )
+                    msg = f"Opened and pre-filled {len(filled_dealers)} form(s): {', '.join(filled_dealers)}."
+                    if missing_notes:
+                        msg += f" Required fields still blank: {'; '.join(missing_notes)}."
+                    self._send_json(HTTPStatus.OK, {"message": msg})
                     return
 
                 if route == "/api/draft/approve-all":

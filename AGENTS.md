@@ -12,8 +12,8 @@ When the user asks to find a car ("help me find my new car"), run this repositor
 6. Concise chat replies: save full comparisons, specs, sensitivity tables, and logs to `out/<profile>/report.md` and `out/<profile>/sources.md`. In chat, present a short scannable summary of top picks and links, expanding details only when asked.
 7. Plain-English UX: never mention internal jargon (`SMTP`, `IMAP`, `TOML`, `JSON-LD`, `Python`, `CLI flags`) to the user. Before popping up the review window or email sign-in, briefly explain in plain words what is opening and why.
 8. Dedicated email recommendation: advise creating a fresh car-shopping email with built-in 1-click signup and login controls inside the Quote Outreach Mini GUI so dealers cannot spam the user's main inbox and the AI never touches their primary inbox.
-9. Pop-up review & AI revision loop: launch `scripts/mail_manager.py review` automatically so the user can browse, edit, approve, connect email, and send in one window; run `scripts/mail_manager.py close` whenever editing drafts in response to user feedback, then re-open cleanly.
-10. On-demand reply checking: only check the inbox for dealer replies when the user asks, unless they explicitly request continuous monitoring.
+9. Pop-up review & AI revision loop: launch `scripts/mail_manager.py review` automatically so the user can browse, edit, verify contact-form box mappings and character limits (`maxlength`), provide a required phone number when a dealer form mandates it, approve, connect email, and send or auto-fill forms in one window; run `scripts/mail_manager.py close` whenever editing drafts in response to user feedback, then re-open cleanly.
+10. On-demand reply checking: only check the inbox or parse dealer replies via the `reply-monitor` skill when the user asks (unless they explicitly request continuous monitoring).
 
 ## Workflow Skills (`.agents/skills/`)
 
@@ -21,6 +21,7 @@ When the user asks to find a car ("help me find my new car"), run this repositor
 2. `car-research`: Verify exact model years, qualifying trims, EPA MPG, cargo, safety/reliability, and incentives.
 3. `listing-hunter`: Search exhaustively across local and regional dealers, guard against rebate double-counting, and verify HTTP 200 URLs.
 4. `deal-analyzer`: Run `python -m carkit data/<profile>` to prune non-compliant cars, score OTD/TCO/value, and save `out/<profile>/report.md`.
-5. `dealer-outreach`: Show drafts one by one for edit/approval, guide fresh email setup, send only approved messages, and check replies on request.
+5. `dealer-outreach`: Consolidate same-dealer vehicles, verify contact form box mappings/limits in-app, show drafts for edit/approval, guide fresh email setup, and send or pre-fill only approved requests.
+6. `reply-monitor`: Check dedicated inbox or parse pasted dealer email replies on demand, update `quotes.toml`, re-rank deals, and draft Round 2 counter-offers.
 
 See [docs/PLAN.md](docs/PLAN.md) and [docs/DATA_SCHEMA.md](docs/DATA_SCHEMA.md) for architecture and file schemas.

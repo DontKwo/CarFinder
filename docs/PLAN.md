@@ -20,7 +20,10 @@ User Prompt ("help me find my new car")
 [4] deal-analyzer      -> python -m carkit data/<profile> -> Prune log, OTD, TCO, negotiation targets, report.md
   |
   v
-[5] dealer-outreach    -> Draft itemized OTD quote emails -> Optional authorized SMTP send -> Track quotes.toml
+[5] dealer-outreach    -> Consolidated OTD drafts -> Mini GUI review & form-limit verify -> Send or pre-fill
+  |
+  v
+[6] reply-monitor      -> On-demand reply parsing into quotes.toml -> Re-rank & draft Round 2 counters
 ```
 
 ## 2. How the AI Handles Any Buyer Scenario
@@ -67,9 +70,9 @@ Each run copies previous `out/<profile>/results.json` to `results.prev.json` and
 
 ## 5. Automated Dealer Outreach & Reply Loop
 
-1. `carkit` writes itemized OTD quote request drafts under `out/<profile>/outreach_drafts/` as `.txt` previews, `.eml` one-click mail files, and `.json` records (using `buyer_name` and optional `buyer_phone` from `preferences.toml`). Users can ask for more drafts (`--top N` / `--all-drafts`) or ask the AI to rewrite any draft.
-2. `scripts/mail_manager.py review` launches a compact local Quote Outreach Mini GUI where buyers can view all drafts, edit text, enter AI revision notes, open 1-click signup or App Password pages for a fresh car-shopping email, verify/connect mail login, open drafts in Gmail Web, or confirm and send approved drafts. Calling `scripts/mail_manager.py close` exits any active review window before AI edits.
-3. `scripts/mail_manager.py check-replies` runs only when the buyer requests a reply check (unless continuous monitoring is explicitly requested), parsing quoted numbers into `data/<profile>/quotes.toml` and flagging follow-ups.
+1. `carkit` writes itemized, dealer-consolidated OTD quote request drafts under `out/<profile>/outreach_drafts/` as `.txt` previews, `.eml` one-click mail files, and `.json` records (using `buyer_name` and optional `buyer_phone` from `preferences.toml`). Users can ask for more drafts (`--top N` / `--all-drafts`) or ask the AI to rewrite any draft.
+2. `scripts/mail_manager.py review` launches a compact local Quote Outreach Mini GUI (`outreach_ui.html` / `.js` / `.css`) where buyers can view all drafts, edit text, update Contact Info live (`First Name`, `Last Name`, `Reply Email`, `Phone`), enter AI revision notes, open 1-click signup/2-Step/App Password pages for a fresh car-shopping email, verify/connect mail login, or inspect dealer web contact forms on the backend via `scripts/form_helper.py` (showing an in-app field-mapping approval popup that checks required `*Phone` fields, ignores anti-spam honeypots, and automatically condenses comments to stay within each site's `maxlength`). Calling `scripts/mail_manager.py close` exits any active review window before AI edits.
+3. `scripts/mail_manager.py check-replies` (guided by the `reply-monitor` skill) runs only when the buyer requests a reply check (or alongside pasted dealer reply text), parsing quoted OTD numbers into `data/<profile>/quotes.toml`, re-ranking deals, and preparing Round 2 counter-offers.
 
 ## Related Documentation
 

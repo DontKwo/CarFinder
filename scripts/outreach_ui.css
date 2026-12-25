@@ -491,11 +491,106 @@ button:disabled {
   color: var(--ui-muted);
 }
 
+.form-field-key[data-missing="true"] {
+  color: var(--ui-danger);
+}
+
 .form-field-val {
   font-size: var(--text-sm);
   color: var(--ui-text);
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+.form-field-val[data-missing="true"] {
+  color: var(--ui-danger);
+  font-weight: 600;
+}
+
+.mapping-dialog {
+  width: min(44rem, 94vw);
+  max-height: 88vh;
+  overflow: hidden;
+}
+
+.mapping-table {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin: var(--sp-3) var(--sp-0);
+  max-height: 54vh;
+  overflow-y: auto;
+  padding-right: var(--sp-1);
+}
+
+.mapping-row {
+  border: var(--ui-border-w) solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  padding: var(--sp-3);
+  background-color: var(--ui-bg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.mapping-row[data-missing="true"] {
+  border-color: var(--ui-danger);
+  background-color: var(--ui-danger-bg);
+}
+
+.mapping-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.mapping-box-label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ui-text);
+}
+
+.mapping-meta {
+  font-size: var(--text-xs);
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mapping-row[data-missing="true"] .mapping-meta {
+  color: var(--ui-danger);
+  font-weight: 600;
+}
+
+.mapping-value {
+  font-size: var(--text-sm);
+  color: var(--ui-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.mapping-phone-fix {
+  margin: var(--sp-3) var(--sp-0);
+  padding: var(--sp-3);
+  border: var(--ui-border-w) solid var(--ui-danger);
+  border-radius: var(--ui-radius);
+  background-color: var(--ui-danger-bg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.mapping-phone-row {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.mapping-phone-row input {
+  flex: 1 1 12rem;
 }
 
 .ai-note-section {

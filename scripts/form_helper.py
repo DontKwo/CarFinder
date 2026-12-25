@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
@@ -28,6 +29,10 @@ HONEYPOT_TOKENS = (
     "address_line3",
     "ui_state",
     "honeypot",
+    "g-recaptcha",
+    "localization",
+    "language",
+    "locale",
     "hp_",
     "botcheck",
     "do_not_fill",
@@ -35,6 +40,16 @@ HONEYPOT_TOKENS = (
 CONTACT_HREF_RE = re.compile(r'href=["\']([^"\']*(?:contact-us|contactus)[^"\']*)["\']', re.IGNORECASE)
 CAPTCHA_RE = re.compile(r"g-recaptcha|recaptcha|hcaptcha|cf-turnstile|turnstile", re.IGNORECASE)
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def _parse_max_length(attr_map: dict[str, str]) -> int:
+    for key in ("maxlength", "data-val-length-max", "ng-maxlength"):
+        raw = str(attr_map.get(key, "")).strip()
+        if raw.isdigit():
+            limit_chars = int(raw)
+            if 0 < limit_chars < 100000:
+                return limit_chars
+    return 0
 
 
 class _FormExtractor(HTMLParser):
@@ -60,15 +75,30 @@ class _FormExtractor(HTMLParser):
             self.form_index += 1
             self.forms.append({"action": attr_map.get("action", ""), "fields": []})
         elif self.in_form and t in ("input", "textarea", "select"):
+            placeholder = attr_map.get("placeholder", "").strip()
+            style_lower = attr_map.get("style", "").replace(" ", "").lower()
+            hidden_style = (
+                "display:none" in style_lower
+                or "visibility:hidden" in style_lower
+                or "opacity:0" in style_lower
+                or "-9999" in style_lower
+                or "honeypot" in attr_map.get("class", "").lower()
+            )
             self.forms[self.form_index]["fields"].append(
                 {
                     "tag": t,
                     "type": attr_map.get("type", "textarea" if t == "textarea" else "select" if t == "select" else "text").lower(),
                     "name": attr_map.get("name", "").strip(),
                     "id": attr_map.get("id", "").strip(),
-                    "placeholder": attr_map.get("placeholder", "").strip(),
+                    "placeholder": placeholder,
                     "aria_label": attr_map.get("aria-label", "").strip(),
-                    "required": "required" in attr_map,
+                    "required": (
+                        "required" in attr_map
+                        or attr_map.get("aria-required", "").lower() == "true"
+                        or "*" in placeholder
+                    ),
+                    "max_length": _parse_max_length(attr_map),
+                    "hidden_style": hidden_style,
                 }
             )
 
@@ -89,35 +119,46 @@ class _FormExtractor(HTMLParser):
 
 
 def _is_honeypot_or_ignored(field: dict[str, Any]) -> bool:
+    if field.get("hidden_style"):
+        return True
     ftype = field.get("type", "text")
     if ftype in ("hidden", "submit", "button", "reset", "image", "file"):
         return True
-    ident = f"{field.get('name', '')} {field.get('id', '')} {field.get('placeholder', '')}".lower()
+    ident = f"{field.get('name', '')} {field.get('id', '')} {field.get('placeholder', '')} {field.get('aria_label', '')}".lower()
     if any(tok in ident for tok in HONEYPOT_TOKENS):
         return True
-    return "friend" in ident
+    if field.get("id", "").lower() == "contactname" and not field.get("name"):
+        return True
+    return "friend" in ident or "search" in ident
 
 
 def _map_field_role(field: dict[str, Any], label_text: str) -> tuple[str, str]:
     """Return `(role, friendly_label)` for an HTML form field."""
     combined = f"{field.get('name', '')} {field.get('id', '')} {field.get('placeholder', '')} {field.get('aria_label', '')} {label_text}".lower()
     ftype = field.get("type", "text")
-    if field.get("tag") == "textarea" or any(k in combined for k in ("comment", "message", "question", "note", "inquiry")):
+    tag = field.get("tag", "input")
+    if tag == "textarea" or any(k in combined for k in ("comment", "message", "question", "note", "inquiry")):
         return "message", label_text or field.get("placeholder") or "Comments / Message"
     if ftype == "checkbox":
         return "checkbox", label_text or field.get("name") or "Consent / Check"
+    if tag == "select":
+        if "preferred" in combined and "contact" in combined:
+            return "preferred_contact", label_text or "Preferred Contact"
+        if "department" in combined or "formtype" in combined:
+            return "department", label_text or "Department"
+        return "other", label_text or field.get("name") or "Select Option"
     if "first" in combined:
         return "first_name", label_text or "First Name"
     if "last" in combined:
         return "last_name", label_text or "Last Name"
-    if any(k in combined for k in ("full name", "your name", "contact name", "customer name", "name")) and "user" not in combined:
-        return "full_name", label_text or field.get("placeholder") or "Full Name"
-    if ftype == "email" or "email" in combined:
+    if (ftype == "email" or "email" in combined) and "name" not in combined:
         return "email", label_text or "Email"
-    if ftype == "tel" or any(k in combined for k in ("phone", "mobile", "cell")):
-        return "phone", label_text or "Phone"
     if any(k in combined for k in ("zip", "postal")):
         return "zip", label_text or "ZIP Code"
+    if ftype == "tel" or any(k in combined for k in ("phone", "mobile", "cell")):
+        return "phone", label_text or "Phone"
+    if any(k in combined for k in ("full name", "your name", "contact name", "customer name", "name")) and "user" not in combined:
+        return "full_name", label_text or field.get("placeholder") or "Full Name"
     if "vin" in combined:
         return "vin", label_text or "VIN"
     if "stock" in combined:
@@ -127,25 +168,159 @@ def _map_field_role(field: dict[str, Any], label_text: str) -> tuple[str, str]:
     return "other", label_text or field.get("placeholder") or field.get("name") or "Optional Field"
 
 
-def _value_for_role(role: str, draft: dict[str, Any], contact: dict[str, str]) -> str:
+def compact_message_for_limit(
+    body: str,
+    draft: dict[str, Any],
+    max_chars: int,
+    contact: dict[str, str] | None = None,
+) -> tuple[str, bool]:
+    """Condense consolidated OTD text cleanly when a dealer comment box enforces max_chars."""
+    text = body.strip()
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+
+    c = contact or {}
+    buyer = f"{str(c.get('first_name', '')).strip()} {str(c.get('last_name', '')).strip()}".strip() or str(
+        draft.get("buyer_name", "")
+    ).strip()
+    home_zip = str(c.get("home_zip", "")).strip() or str(draft.get("buyer_zip", "")).strip()
+    dealer = str(draft.get("dealer_name", "")).strip() or "Sales Team"
+    vins = [str(v).strip() for v in draft.get("vins", []) if str(v).strip()]
+    if not vins and draft.get("vin"):
+        vins = [part.strip() for part in str(draft.get("vin", "")).split(",") if part.strip()]
+
+    # Try keeping custom edits while trimming verbose URL sub-lines first.
+    no_urls = re.sub(r"\n\s*Listing:\s*https?://\S+", "", text)
+    if len(no_urls) <= max_chars:
+        return no_urls, True
+
+    signoff = f"Best,\n{buyer}" if buyer else "Thank you!"
+    zip_tag = f" for ZIP {home_zip}" if home_zip else ""
+
+    # Parse vehicle lines from draft body ("1. 2027 Kia ... (VIN: X, Stock #: Y)") when available.
+    veh_lines = re.findall(r"^\d+\.\s+(.+?)$", no_urls, flags=re.MULTILINE)
+    veh_lines = [ln for ln in veh_lines if "VIN:" in ln or "Stock #:" in ln]
+    if not veh_lines and draft.get("vehicle_label"):
+        vin_label = f" (VIN: {', '.join(vins)})" if vins else ""
+        veh_lines = [f"{draft.get('vehicle_label')}{vin_label}"]
+
+    if veh_lines:
+        header = f"Hello {dealer} Sales,\nBest upfront written OTD quote{zip_tag} (price, rebates/APR, doc fee, $0 add-ons, tax/reg):"
+        candidate = "\n".join([header, *[f"{idx}. {ln}" for idx, ln in enumerate(veh_lines, 1)], signoff])
+        if len(candidate) <= max_chars:
+            return candidate, True
+
+    if vins:
+        short_header = f"Hello {dealer},\nWritten OTD quote{zip_tag} (price, rebates, doc fee, $0 add-ons, tax/reg) for VINs: {', '.join(vins)}."
+        candidate = f"{short_header}\n{signoff}"
+        if len(candidate) <= max_chars:
+            return candidate, True
+
+    # Final hard boundary cap preserving signoff if possible.
+    if len(signoff) + 20 < max_chars:
+        budget = max_chars - len(signoff) - 5
+        clipped = no_urls[:budget].rsplit(" ", 1)[0].rstrip()
+        return f"{clipped}...\n{signoff}"[:max_chars], True
+    return no_urls[:max_chars], True
+
+
+def _fit_role_value(
+    role: str,
+    raw_value: str,
+    max_length: int,
+    draft: dict[str, Any],
+    contact: dict[str, str],
+) -> tuple[str, bool]:
+    if not raw_value or max_length <= 0 or len(raw_value) <= max_length:
+        return raw_value, False
+    if role == "message":
+        return compact_message_for_limit(raw_value, draft, max_length, contact)
+    return raw_value[:max_length], True
+
+
+def _raw_value_for_role(role: str, draft: dict[str, Any], contact: dict[str, str]) -> str:
     first = str(contact.get("first_name", "")).strip()
     last = str(contact.get("last_name", "")).strip()
     full_name = f"{first} {last}".strip()
     mapping = {
-        "first_name": first or "[Add First Name above]",
-        "last_name": last or "[Add Last Name above]",
-        "full_name": full_name or "[Add Name above]",
-        "email": str(contact.get("email", "")).strip() or "[Add your contact email above]",
-        "phone": str(contact.get("phone", "")).strip() or "(Left blank)",
-        "zip": str(contact.get("home_zip", "")).strip() or "(Left blank)",
-        "vin": str(draft.get("vin", "")).strip() or "(Optional)",
-        "stock_number": str(draft.get("stock_number", "")).strip() or "(Optional)",
+        "first_name": first,
+        "last_name": last,
+        "full_name": full_name,
+        "email": str(contact.get("email", "")).strip(),
+        "phone": str(contact.get("phone", "")).strip(),
+        "zip": str(contact.get("home_zip", "")).strip(),
+        "vin": str(draft.get("vin", "")).strip(),
+        "stock_number": str(draft.get("stock_number", "")).strip(),
         "subject": str(draft.get("subject", "")).strip(),
         "message": str(draft.get("body", "")).strip(),
+        "preferred_contact": "Email",
+        "department": "Sales",
+        "checkbox": "",
+        "other": "",
+    }
+    return mapping.get(role, "")
+
+
+def _value_for_role(role: str, draft: dict[str, Any], contact: dict[str, str]) -> str:
+    raw = _raw_value_for_role(role, draft, contact)
+    if raw:
+        return raw
+    placeholders = {
+        "first_name": "[Add First Name above]",
+        "last_name": "[Add Last Name above]",
+        "full_name": "[Add Name above]",
+        "email": "[Add your contact email above]",
+        "phone": "(Left blank)",
+        "zip": "(Left blank)",
+        "vin": "(Optional)",
+        "stock_number": "(Optional)",
         "checkbox": "(Leave unchecked unless required consent)",
         "other": "(Skipped unless needed)",
     }
-    return mapping.get(role, "")
+    return placeholders.get(role, "")
+
+
+def _make_box_hint(field: dict[str, Any], label_text: str, role: str) -> str:
+    ident = field.get("id") or field.get("name") or role
+    lbl = label_text or field.get("placeholder") or ident
+    if ident and ident.lower() != lbl.lower():
+        return f"{lbl} (#{ident})"
+    return lbl
+
+
+def _build_inspect_summary(rows: list[dict[str, Any]], has_captcha: bool, form_url: str, dynamic: bool = False) -> dict[str, Any]:
+    missing_req = [row["label"].replace("*", "").strip() for row in rows if row.get("missing_required")]
+    adjusted_notes = [
+        f"{row['label'].replace('*', '').strip()} ({row['raw_char_count']} -> {row['char_count']} / {row['max_length']} chars)"
+        for row in rows
+        if row.get("adjusted_for_limit")
+    ]
+    over_limit = [row["label"].replace("*", "").strip() for row in rows if row.get("over_limit")]
+    if dynamic:
+        badge = "Form Detected (Browser Page)"
+        note = "This dealer loads its form in your browser. Fill or adjust the previewed Contact Info above before opening."
+    else:
+        badge = f"Form Detected ({len(rows)} boxes)"
+        if missing_req:
+            note = f"Required on this form: {', '.join(missing_req)}. Add above before filling."
+        elif has_captcha:
+            note = "Human verification check detected: browser auto-fill will fill all mapped boxes and pause for you to confirm."
+        elif adjusted_notes:
+            note = f"Auto-condensed to fit dealer character limit: {'; '.join(adjusted_notes)}."
+        else:
+            note = "All mapped boxes above fit site limits and are ready to verify and fill in your browser."
+    return {
+        "status": "dynamic_form" if dynamic else "form_detected",
+        "badge": badge,
+        "form_url": form_url,
+        "has_captcha": has_captcha,
+        "note": note,
+        "fields": rows,
+        "missing_required_fields": missing_req,
+        "adjusted_fields": adjusted_notes,
+        "over_limit_fields": over_limit,
+        "ready_to_fill": bool(rows and not missing_req and not over_limit),
+    }
 
 
 def parse_html_form_fields(html_text: str, page_url: str, draft: dict[str, Any], contact: dict[str, str]) -> dict[str, Any]:
@@ -168,63 +343,40 @@ def parse_html_form_fields(html_text: str, page_url: str, draft: dict[str, Any],
 
     if not best_fields:
         standard_roles = [
-            ("first_name", "First Name"),
-            ("last_name", "Last Name"),
-            ("email", "Email"),
-            ("phone", "Phone"),
-            ("zip", "ZIP Code"),
-            ("message", "Comments / Message"),
+            ("first_name", "First Name", True),
+            ("last_name", "Last Name", True),
+            ("email", "Email", True),
+            ("phone", "Phone", False),
+            ("zip", "ZIP Code", False),
+            ("message", "Comments / Message", False),
         ]
-        preview_rows = [
-            {
-                "role": role,
-                "label": label,
-                "name": role,
-                "value": _value_for_role(role, draft, contact),
-                "required": role in ("first_name", "last_name", "email", "message"),
-            }
-            for role, label in standard_roles
-        ]
-        return {
-            "status": "dynamic_form",
-            "badge": "Form Detected (Browser Page)",
-            "form_url": discovered_contact or page_url,
-            "has_captcha": has_captcha,
-            "note": "This dealer loads its form dynamically in your browser. Click Fill Form in Browser to populate these boxes automatically.",
-            "fields": preview_rows,
-        }
+        preview_rows = []
+        for role, label, req in standard_roles:
+            raw_val = _raw_value_for_role(role, draft, contact)
+            preview_rows.append(
+                {
+                    "role": role,
+                    "label": label,
+                    "box_name": label,
+                    "name": role,
+                    "value": _value_for_role(role, draft, contact),
+                    "raw_char_count": len(raw_val),
+                    "char_count": len(raw_val),
+                    "max_length": 0,
+                    "adjusted_for_limit": False,
+                    "required": req,
+                    "missing_required": bool(req and not raw_val),
+                    "over_limit": False,
+                }
+            )
+        return _build_inspect_summary(preview_rows, has_captcha, discovered_contact or page_url, dynamic=True)
 
-    preview_rows = []
-    seen_roles: set[str] = set()
-    for field in best_fields:
-        label_text = parser.labels_by_for.get(field["id"], "")
-        role, friendly = _map_field_role(field, label_text)
-        if role == "other" and not field.get("required"):
-            continue
-        if role in seen_roles and role != "other":
-            continue
-        seen_roles.add(role)
-        preview_rows.append(
-            {
-                "role": role,
-                "label": friendly,
-                "name": field.get("name") or field.get("id") or role,
-                "value": _value_for_role(role, draft, contact),
-                "required": bool(field.get("required")),
-            }
-        )
-    return {
-        "status": "form_detected",
-        "badge": f"Form Detected ({len(preview_rows)} boxes)",
-        "form_url": page_url,
-        "has_captcha": has_captcha,
-        "note": (
-            "Human verification check detected on this page: browser auto-fill will fill all boxes and pause for you to confirm."
-            if has_captcha
-            else "All mapped boxes above are ready to pre-fill in your browser for quick review and submission."
-        ),
-        "fields": preview_rows,
-    }
+    rows = _build_role_rows_from_raw(
+        [{**f, "label": parser.labels_by_for.get(f["id"], "")} for f in best_fields],
+        draft,
+        contact,
+    )
+    return _build_inspect_summary(rows, has_captcha, page_url, dynamic=False)
 
 
 @lru_cache(maxsize=64)
@@ -246,23 +398,48 @@ def _build_role_rows_from_raw(
 ) -> list[dict[str, Any]]:
     preview_rows: list[dict[str, Any]] = []
     seen_roles: set[str] = set()
+    mapped: list[tuple[dict[str, Any], str, str, str]] = []
     for field in raw_fields:
         if _is_honeypot_or_ignored(field):
             continue
         label_text = str(field.get("label", "")).strip()
         role, friendly = _map_field_role(field, label_text)
+        mapped.append((field, label_text, role, friendly))
+
+    detected_roles = {item[2] for item in mapped}
+    for field, label_text, role, friendly in mapped:
+        if role == "full_name" and {"first_name", "last_name"}.issubset(detected_roles):
+            continue
         if role == "other" and not field.get("required"):
             continue
         if role in seen_roles and role != "other":
             continue
         seen_roles.add(role)
+        max_len = int(field.get("max_length") or 0)
+        raw_val = _raw_value_for_role(role, draft, contact)
+        fitted_val, adjusted = _fit_role_value(role, raw_val, max_len, draft, contact)
+        is_req = bool(field.get("required") or "*" in friendly or "*" in str(field.get("placeholder", "")))
+        missing_req = bool(is_req and role in ("first_name", "last_name", "full_name", "email", "phone", "zip", "message") and not raw_val)
+        if missing_req:
+            display_val = f"[Required by dealer: add {friendly.replace('*', '').strip()} above]"
+        elif fitted_val:
+            display_val = fitted_val
+        else:
+            display_val = _value_for_role(role, draft, contact)
         preview_rows.append(
             {
                 "role": role,
                 "label": friendly,
+                "box_name": _make_box_hint(field, label_text, role),
                 "name": field.get("name") or field.get("id") or role,
-                "value": _value_for_role(role, draft, contact),
-                "required": bool(field.get("required")),
+                "value": display_val,
+                "raw_char_count": len(raw_val),
+                "char_count": len(fitted_val) if fitted_val else 0,
+                "max_length": max_len,
+                "adjusted_for_limit": adjusted,
+                "required": is_req,
+                "missing_required": missing_req,
+                "over_limit": bool(max_len > 0 and len(fitted_val) > max_len),
             }
         )
     return preview_rows
@@ -400,14 +577,18 @@ def _collect_inputs_script() -> str:
       const ftype = (el.type || (el.tagName === "TEXTAREA" ? "textarea" : el.tagName === "SELECT" ? "select" : "text")).toLowerCase();
       if (["hidden", "submit", "button", "reset", "image", "file"].includes(ftype)) continue;
       const rect = el.getBoundingClientRect();
-      if (rect.width < 4 || rect.height < 4) continue;
-      const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}}`.toLowerCase();
-      if (honeypots.some(tok => hay.includes(tok)) || hay.includes("friend")) continue;
+      const cs = window.getComputedStyle(el);
+      if (rect.width < 4 || rect.height < 4 || rect.right <= 2 || rect.left < -50) continue;
+      if (cs.opacity === "0" || cs.visibility === "hidden" || cs.display === "none") continue;
+      const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}} ${{el.getAttribute("aria-label") || ""}}`.toLowerCase();
+      if (honeypots.some(tok => hay.includes(tok)) || hay.includes("friend") || hay.includes("search")) continue;
       let labelText = "";
       if (el.id) {{
         const lbl = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`) || document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
         if (lbl) labelText = (lbl.textContent || "").trim();
       }}
+      const attrMax = parseInt(el.getAttribute("data-val-length-max") || el.getAttribute("ng-maxlength") || "0", 10) || 0;
+      const rawMax = el.maxLength && el.maxLength > 0 && el.maxLength < 100000 ? el.maxLength : attrMax;
       out.push({{
         tag: el.tagName.toLowerCase(),
         type: ftype,
@@ -416,7 +597,8 @@ def _collect_inputs_script() -> str:
         placeholder: el.placeholder || "",
         aria_label: el.getAttribute("aria-label") || "",
         label: labelText,
-        required: Boolean(el.required || (el.placeholder || "").includes("*")),
+        max_length: rawMax,
+        required: Boolean(el.required || el.getAttribute("aria-required") === "true" || (el.placeholder || "").includes("*") || labelText.includes("*")),
       }});
     }}
     for (const host of root.querySelectorAll("*")) {{
@@ -556,19 +738,50 @@ def inspect_contact_form(draft: dict[str, Any], contact: dict[str, str]) -> dict
             raw_fields = [dict(pairs) for pairs in frozen_fields]
             rows = _build_role_rows_from_raw(raw_fields, draft, contact)
             if rows:
-                return {
-                    "status": "form_detected",
-                    "badge": f"Form Detected ({len(rows)} boxes)",
-                    "form_url": parsed["form_url"],
-                    "has_captcha": bool(parsed["has_captcha"] or dyn_captcha),
-                    "note": (
-                        "Human verification check detected: browser auto-fill will populate these boxes and pause for you to confirm."
-                        if (parsed["has_captcha"] or dyn_captcha)
-                        else "Detected live boxes on the dealer form. Click Fill Contact Form in Browser to open and populate them automatically."
-                    ),
-                    "fields": rows,
-                }
+                return _build_inspect_summary(
+                    rows,
+                    bool(parsed["has_captcha"] or dyn_captcha),
+                    parsed["form_url"],
+                    dynamic=False,
+                )
     return parsed
+
+
+def inspect_all_contact_forms(drafts: list[dict[str, Any]], contact: dict[str, str]) -> dict[str, Any]:
+    """Inspect all form-only drafts in parallel and summarize readiness and limits."""
+    targets = [d for d in drafts if not str(d.get("to_email", "")).strip() and d.get("status") != "sent"]
+    results: dict[str, dict[str, Any]] = {}
+    if targets:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = {str(d.get("listing_id", "")): pool.submit(inspect_contact_form, d, contact) for d in targets}
+            for lid, fut in futs.items():
+                try:
+                    results[lid] = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    results[lid] = {
+                        "status": "error",
+                        "badge": "Check Failed",
+                        "form_url": "",
+                        "has_captcha": False,
+                        "note": str(exc),
+                        "fields": [],
+                        "missing_required_fields": [],
+                        "adjusted_fields": [],
+                        "over_limit_fields": [],
+                        "ready_to_fill": False,
+                    }
+    ready = sum(1 for item in results.values() if item.get("ready_to_fill"))
+    needs_phone = sum(1 for item in results.values() if any("phone" in m.lower() for m in item.get("missing_required_fields", [])))
+    shortened = sum(1 for item in results.values() if item.get("adjusted_fields"))
+    return {
+        "results": results,
+        "summary": {
+            "checked": len(results),
+            "ready": ready,
+            "needs_phone": needs_phone,
+            "shortened": shortened,
+        },
+    }
 
 
 def _reserve_free_port() -> int:
@@ -587,6 +800,11 @@ def _ws_connect_and_eval(ws_url: str, js_expr: str) -> Any:
 
 
 def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str]) -> str:
+    raw_msg = str(draft.get("body", "")).strip()
+    compact_500, _ = compact_message_for_limit(raw_msg, draft, 500, contact)
+    compact_400, _ = compact_message_for_limit(raw_msg, draft, 400, contact)
+    compact_300, _ = compact_message_for_limit(raw_msg, draft, 300, contact)
+    compact_250, _ = compact_message_for_limit(raw_msg, draft, 250, contact)
     payload = {
         "first_name": str(contact.get("first_name", "")).strip(),
         "last_name": str(contact.get("last_name", "")).strip(),
@@ -597,7 +815,13 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
         "vin": str(draft.get("vin", "")).strip(),
         "stock_number": str(draft.get("stock_number", "")).strip(),
         "subject": str(draft.get("subject", "")).strip(),
-        "message": str(draft.get("body", "")).strip(),
+        "message": raw_msg,
+        "message_presets": {
+            "500": compact_500,
+            "400": compact_400,
+            "300": compact_300,
+            "250": compact_250,
+        },
         "honeypots": list(HONEYPOT_TOKENS),
     }
     data_json = json.dumps(payload)
@@ -607,7 +831,7 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
   const cfg = {data_json};
   const inputs = [];
   const collectRoots = (root) => {{
-    for (const el of root.querySelectorAll("input, textarea")) inputs.push({{ el, root }});
+    for (const el of root.querySelectorAll("input, textarea, select")) inputs.push({{ el, root }});
     for (const host of root.querySelectorAll("*")) {{
       if (host.shadowRoot) collectRoots(host.shadowRoot);
     }}
@@ -621,11 +845,40 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
   }};
   collectRoots(document);
 
+  const visibleCandidates = inputs.filter(pair => {{
+    const el = pair.el;
+    const ftype = (el.type || el.tagName || "").toLowerCase();
+    if (["hidden", "submit", "button", "reset", "image", "file", "checkbox", "radio"].includes(ftype)) return false;
+    const rect = el.getBoundingClientRect();
+    const cs = window.getComputedStyle(el);
+    if (rect.width < 4 || rect.height < 4 || rect.right <= 2 || rect.left < -50) return false;
+    if (cs.opacity === "0" || cs.visibility === "hidden" || cs.display === "none") return false;
+    const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}} ${{el.getAttribute("aria-label") || ""}}`.toLowerCase();
+    if (cfg.honeypots.some(tok => hay.includes(tok)) || hay.includes("friend") || hay.includes("search")) return false;
+    return true;
+  }});
+
+  const hasSplitName = visibleCandidates.some(pair => {{
+    const h = `${{pair.el.name || ""}} ${{pair.el.id || ""}} ${{pair.el.placeholder || ""}}`.toLowerCase();
+    return h.includes("first") || h.includes("last");
+  }});
+
+  const pickCompactMessage = (maxLen) => {{
+    if (!maxLen || cfg.message.length <= maxLen) return cfg.message;
+    for (const k of ["500", "400", "300", "250"]) {{
+      const cand = cfg.message_presets[k] || "";
+      if (cand && cand.length <= maxLen) return cand;
+    }}
+    const base = cfg.message_presets["250"] || cfg.message;
+    return base.slice(0, maxLen).trimEnd();
+  }};
+
   const filled = [];
+  const missingRequired = [];
   const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
   const setNative = (el, val) => {{
     el.focus();
-    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc && desc.set) desc.set.call(el, val);
     else el.value = val;
@@ -634,49 +887,78 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
     el.dispatchEvent(new Event("blur", {{ bubbles: true }}));
   }};
 
-  for (const pair of inputs) {{
+  for (const pair of visibleCandidates) {{
     const el = pair.el;
     const root = pair.root;
     const ftype = (el.type || "").toLowerCase();
-    if (["hidden", "submit", "button", "reset", "image", "file", "checkbox", "radio"].includes(ftype)) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 4 || rect.height < 4) continue;
     let lbl = "";
     if (el.id) {{
       const l = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`) || document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
       if (l) lbl = l.textContent || "";
     }}
     const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}} ${{el.getAttribute("aria-label") || ""}} ${{lbl}}`.toLowerCase();
-    if (cfg.honeypots.some(tok => hay.includes(tok)) || hay.includes("friend") || hay.includes("search")) continue;
+    const attrMax = parseInt(el.getAttribute("data-val-length-max") || el.getAttribute("ng-maxlength") || "0", 10) || 0;
+    const maxLen = el.maxLength && el.maxLength > 0 && el.maxLength < 100000 ? el.maxLength : attrMax;
+    const isReq = Boolean(el.required || el.getAttribute("aria-required") === "true" || (el.placeholder || "").includes("*") || lbl.includes("*"));
+
+    if (el.tagName === "SELECT") {{
+      if (hay.includes("preferred") && hay.includes("contact")) {{
+        const opt = Array.from(el.options).find(o => /email/i.test(o.text) || /email/i.test(o.value));
+        if (opt) {{
+          setNative(el, opt.value);
+          filled.push({{ label: lbl.trim() || "Preferred Contact", name: el.name || el.id, role: "preferred_contact", value: opt.text.trim(), char_count: opt.text.trim().length, max_length: 0 }});
+        }}
+      }} else if (hay.includes("department") || hay.includes("formtype")) {{
+        const opt = Array.from(el.options).find(o => /^sales$/i.test(o.text.trim()) || /sales/i.test(o.text));
+        if (opt) {{
+          setNative(el, opt.value);
+          filled.push({{ label: lbl.trim() || "Department", name: el.name || el.id, role: "department", value: opt.text.trim(), char_count: opt.text.trim().length, max_length: 0 }});
+        }}
+      }}
+      continue;
+    }}
+
     let val = "";
     let role = "";
+    let roleKey = "";
     if (el.tagName === "TEXTAREA" || /comment|message|question|note|inquiry/.test(hay)) {{
-      val = cfg.message; role = "Comments / Message";
+      val = pickCompactMessage(maxLen); role = "Comments / Message"; roleKey = "message";
     }} else if (hay.includes("first")) {{
-      val = cfg.first_name; role = "First Name";
+      val = cfg.first_name; role = "First Name"; roleKey = "first_name";
     }} else if (hay.includes("last")) {{
-      val = cfg.last_name; role = "Last Name";
-    }} else if (/full name|your name|contact name|customer name|\\bname\\b/.test(hay) && !hay.includes("user")) {{
-      val = cfg.full_name; role = "Full Name";
-    }} else if (ftype === "email" || hay.includes("email")) {{
-      val = cfg.email; role = "Email";
-    }} else if (ftype === "tel" || /phone|mobile|cell/.test(hay)) {{
-      val = cfg.phone; role = "Phone";
+      val = cfg.last_name; role = "Last Name"; roleKey = "last_name";
+    }} else if ((ftype === "email" || hay.includes("email")) && !hay.includes("name")) {{
+      val = cfg.email; role = "Email"; roleKey = "email";
     }} else if (/zip|postal/.test(hay)) {{
-      val = cfg.zip; role = "ZIP Code";
+      val = cfg.zip; role = "ZIP Code"; roleKey = "zip";
+    }} else if (ftype === "tel" || /phone|mobile|cell/.test(hay)) {{
+      val = cfg.phone; role = "Phone"; roleKey = "phone";
+    }} else if (/full name|your name|contact name|customer name|\\bname\\b/.test(hay) && !hay.includes("user") && !hasSplitName) {{
+      val = cfg.full_name; role = "Full Name"; roleKey = "full_name";
     }} else if (hay.includes("vin")) {{
-      val = cfg.vin; role = "VIN";
+      val = cfg.vin; role = "VIN"; roleKey = "vin";
     }} else if (hay.includes("stock")) {{
-      val = cfg.stock_number; role = "Stock #";
+      val = cfg.stock_number; role = "Stock #"; roleKey = "stock_number";
     }} else if (hay.includes("subject")) {{
-      val = cfg.subject; role = "Subject";
+      val = cfg.subject; role = "Subject"; roleKey = "subject";
     }}
+
     if (role && val) {{
-      setNative(el, val);
-      filled.push({{ label: lbl.trim() || role, name: el.name || el.id || role, value: val }});
+      const safeVal = maxLen > 0 && val.length > maxLen ? val.slice(0, maxLen) : val;
+      setNative(el, safeVal);
+      filled.push({{
+        label: lbl.trim() || el.placeholder || role,
+        name: el.name || el.id || roleKey,
+        role: roleKey,
+        value: safeVal,
+        char_count: safeVal.length,
+        max_length: maxLen,
+      }});
+    }} else if (role && isReq && !val) {{
+      missingRequired.push(lbl.trim() || role);
     }}
   }}
-  return {{ count: inputs.length, filled, hasCaptcha }};
+  return {{ count: visibleCandidates.length, filled, missingRequired, hasCaptcha }};
 }})()
 """
 
@@ -781,18 +1063,23 @@ def fill_contact_form_in_browser(
         cdp.close()
 
     filled_fields = result.get("filled", []) if result else []
+    missing_req = result.get("missingRequired", []) if result else []
     has_captcha = bool(result.get("hasCaptcha", False)) if result else False
     if filled_fields:
-        msg = (
-            f"Filled {len(filled_fields)} boxes on the dealer contact form. "
-            + ("Complete the human-verification check in the browser window and click Submit." if has_captcha else "Review the pre-filled browser window and click Submit when ready.")
-        )
+        msg = f"Filled {len(filled_fields)} boxes on the dealer contact form."
+        if missing_req:
+            msg += f" Still needed on this form: {', '.join(missing_req)}."
+        elif has_captcha:
+            msg += " Complete the human-verification check in the browser window and click Submit."
+        else:
+            msg += " Review the pre-filled browser window and click Submit when ready."
     else:
         msg = "Opened the dealer page in your browser. If a contact modal or security check appeared, complete it first and paste via Copy Subject & Message if needed."
     return {
         "ok": True,
         "form_url": target_url,
         "filled_fields": filled_fields,
+        "missing_required": missing_req,
         "has_captcha": has_captcha,
         "message": msg,
     }
