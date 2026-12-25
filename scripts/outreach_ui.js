@@ -72,7 +72,20 @@
     const btnHideSetup = makeButton("btn-hide-setup", "Hide Setup", "Collapse the email setup panel", "", "frequent");
     const btnOpenGmailSignup = makeButton("btn-open-gmail-signup", "Create New Gmail", "Open Google account creation in browser", "ui-btn-primary", "rare");
     const btnOpenOutlookSignup = makeButton("btn-open-outlook-signup", "Create New Outlook", "Open Outlook account creation in browser", "ui-btn-subtle", "rare");
-    const btnOpenAppPw = makeButton("btn-open-app-pw", "Open Security Setup", "Open security page to create an app passcode", "ui-btn-subtle", "rare");
+    const btnOpenTwoStep = makeButton(
+      "btn-open-two-step",
+      "1. Turn on 2-Step Verification",
+      "Required first on Google before App Passcodes becomes available for your account",
+      "ui-btn-subtle",
+      "rare"
+    );
+    const btnOpenAppPw = makeButton(
+      "btn-open-app-pw",
+      "2. Get App Passcode",
+      "Click Turn on 2-Step Verification next to this first if Google says the setting is unavailable",
+      "ui-btn-subtle",
+      "rare"
+    );
 
     const inputEmail = createNode("input", {
       id: "input-email",
@@ -101,6 +114,11 @@
       createNode("div", {}, [btnConnectSubmit]),
     ]);
 
+    const setupGuideHint = createNode("p", {
+      class: "hint-text",
+      text: "Note: Google hides App Passcodes until 2-Step Verification is turned on for that account (and some managed accounts block it). Turn on Step 1 first, or skip setup and click More options -> Open in Gmail Web below to send directly from your browser.",
+    });
+
     const setupWrap = createNode("section", { class: "ui-expand-morph", id: "setup-drawer-wrap", "data-open": "false" }, [
       createNode("div", { class: "ui-expand-morph-inner" }, [
         createNode("div", { class: "setup-drawer" }, [
@@ -111,8 +129,9 @@
             }),
             btnHideSetup,
           ]),
-          createNode("div", { class: "setup-quick-row" }, [btnOpenGmailSignup, btnOpenOutlookSignup, btnOpenAppPw]),
+          createNode("div", { class: "setup-quick-row" }, [btnOpenGmailSignup, btnOpenOutlookSignup, btnOpenTwoStep, btnOpenAppPw]),
           connectForm,
+          setupGuideHint,
           setupStatus,
         ]),
       ]),
@@ -130,15 +149,38 @@
     const globalStatus = createNode("div", { id: "global-status", class: "status-banner", role: "status", hidden: true });
     const draftHeading = createNode("h2", { id: "draft-heading", text: "Select a draft" });
     const draftMeta = createNode("div", { class: "vehicle-meta", id: "draft-meta" });
-    const linkListing = createNode("a", { class: "link-btn", id: "link-listing", href: "#listing", target: "_blank", rel: "noopener noreferrer", text: "Open Listing" });
-    const linkDealerContact = createNode("a", { class: "link-btn", id: "link-dealer-contact", href: "#contact", target: "_blank", rel: "noopener noreferrer", hidden: true, text: "Dealer Contact Form" });
+    const linkListing = createNode("a", {
+      class: "link-btn",
+      id: "link-listing",
+      href: "#listing",
+      target: "_blank",
+      rel: "noopener noreferrer",
+      title: "Open this listing page to see dealer details or find their contact link",
+      text: "Open Listing",
+    });
+    const linkDealerContact = createNode("a", {
+      class: "link-btn",
+      id: "link-dealer-contact",
+      href: "#contact",
+      target: "_blank",
+      rel: "noopener noreferrer",
+      title: "Open this dealer's web contact form link",
+      hidden: true,
+      text: "Dealer Contact Form",
+    });
 
-    const fieldTo = createNode("input", { id: "field-to", type: "text", placeholder: "Enter dealer sales email if not listed" });
+    const fieldToTooltip = "Click Open Listing or Dealer Contact Form above to find the link or dealer email.";
+    const fieldTo = createNode("input", {
+      id: "field-to",
+      type: "text",
+      title: fieldToTooltip,
+      placeholder: "Click Open Listing or Dealer Contact Form above to find the link or email",
+    });
     const missingEmailHint = createNode("p", {
       class: "hint-text",
       id: "missing-email-hint",
       hidden: true,
-      text: "This dealer hides its email behind a web contact form. Enter a salesperson email above, or open More options to copy the formatted text and paste it on their Dealer Contact Form.",
+      text: "Click Open Listing or Dealer Contact Form above to find the link or salesperson email, then paste it above or use More options to copy the formatted text.",
     });
     const fieldSubject = createNode("input", { id: "field-subject", type: "text" });
     const fieldBody = createNode("textarea", { id: "field-body" });
@@ -155,7 +197,7 @@
         createNode("div", { class: "link-row" }, [linkListing, linkDealerContact]),
       ]),
       createNode("div", { class: "field-group" }, [
-        createNode("label", { for: "field-to", text: "To (Dealer Internet Sales Email)" }),
+        createNode("label", { for: "field-to", title: fieldToTooltip, text: "To (Dealer Internet Sales Email)" }),
         fieldTo,
         missingEmailHint,
       ]),
@@ -232,6 +274,7 @@
       setupWrap: setupWrap,
       btnOpenGmailSignup: btnOpenGmailSignup,
       btnOpenOutlookSignup: btnOpenOutlookSignup,
+      btnOpenTwoStep: btnOpenTwoStep,
       btnOpenAppPw: btnOpenAppPw,
       connectForm: connectForm,
       inputEmail: inputEmail,
@@ -546,13 +589,17 @@
     });
 
     if (!state.account.connected) {
-      elements.confirmDesc.textContent = "Connect your dedicated car-shopping email in Email Setup above before sending directly, or use Open in Gmail Web inside More options.";
+      elements.confirmDesc.textContent = "Connect your dedicated car-shopping email in Email Setup above before sending directly, or use Open in Gmail Web inside More options (no app passcode needed).";
       elements.btnConfirmSend.disabled = true;
     } else if (missingEmail.length > 0) {
-      elements.confirmDesc.textContent = "One or more approved drafts still need a dealer email address. Add recipient emails first or skip dealers that only use web contact forms.";
+      elements.confirmDesc.textContent = "One or more approved drafts still need a dealer email address. Click Open Listing or Dealer Contact Form above to find the link or skip web-form dealers.";
       elements.btnConfirmSend.disabled = true;
     } else {
-      elements.confirmDesc.textContent = `Ready to send ${approved.length} approved email(s) from ${state.account.email}:`;
+      const uniqueRecipients = new Set(approved.map(function (d) { return (d.to_email || "").trim().toLowerCase(); }));
+      const mergeNote = uniqueRecipients.size < approved.length
+        ? ` (${uniqueRecipients.size} consolidated emails to unique dealers)`
+        : "";
+      elements.confirmDesc.textContent = `Ready to send ${approved.length} approved draft(s)${mergeNote} from ${state.account.email}:`;
       elements.btnConfirmSend.disabled = false;
     }
 
@@ -621,6 +668,23 @@
       await openExternalUrl(
         "https://signup.live.com/",
         "Opened Outlook account creation in your browser. After creating it, enter that address and passcode below."
+      );
+    });
+
+    elements.btnOpenTwoStep.addEventListener("click", async function () {
+      const addr = elements.inputEmail.value.toLowerCase();
+      let twoStepUrl = "https://myaccount.google.com/signinoptions/twosv";
+      if (addr.includes("outlook") || addr.includes("hotmail") || addr.includes("live.com")) {
+        twoStepUrl = "https://account.live.com/proofs/Manage";
+      } else if (addr.includes("yahoo")) {
+        twoStepUrl = "https://login.yahoo.com/account/security";
+      } else if (addr.includes("icloud") || addr.includes("me.com")) {
+        twoStepUrl = "https://account.apple.com/account/manage";
+      }
+      pulseConfirm(elements.btnOpenTwoStep);
+      await openExternalUrl(
+        twoStepUrl,
+        "Opened 2-Step Verification settings. Enable it there before opening Get App Passcode, or send directly from More options -> Open in Gmail Web."
       );
     });
 

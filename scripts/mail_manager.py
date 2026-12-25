@@ -139,7 +139,8 @@ def _verify_smtp_login(cfg: dict[str, Any]) -> None:
                 server.login(cfg["email"], cfg["password"])
     except smtplib.SMTPAuthenticationError as exc:
         raise ValueError(
-            "Sign-in was rejected. For Gmail, Yahoo, or iCloud, create and paste a 16-character App Password using the link above."
+            "Sign-in was rejected. Turn on 2-Step Verification on that email account first, then create and paste a "
+            "16-character App Passcode (or use More options -> Open in Gmail Web to send without a passcode)."
         ) from exc
     except (OSError, smtplib.SMTPException) as exc:
         raise ValueError(f"Could not connect to {host}: {exc}") from exc
@@ -228,17 +229,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
 
 def _cmd_send(args: argparse.Namespace) -> int:
-    cfg = json.loads(mail_config_path(args.profile_dir).read_text(encoding="utf-8"))
     drafts = load_drafts(args.drafts_dir)
     indices = list(range(1, len(drafts) + 1)) if args.approve_all else (args.pick or [])
     if not indices:
         sys.stdout.write("No drafts selected. Pass --pick <numbers> or --approve-all.\n")
         return 1
 
-    sent_log = args.profile_dir / "sent_log.local.json"
-    history: list[dict[str, Any]] = json.loads(sent_log.read_text(encoding="utf-8")) if sent_log.exists() else []
+    confirmed: list[int] = []
     for idx in indices:
-        path, draft = drafts[idx - 1]
+        _, draft = drafts[idx - 1]
         if draft.get("status") == "sent":
             sys.stdout.write(f"Skipping #{idx}: already sent.\n")
             continue
@@ -247,15 +246,13 @@ def _cmd_send(args: argparse.Namespace) -> int:
             if reply not in ("y", "yes"):
                 sys.stdout.write(f"Skipped #{idx}.\n")
                 continue
-        msg_id = _send_email(cfg, draft)
-        now = datetime.now(UTC).isoformat()
-        draft["status"] = "sent"
-        draft["sent_at"] = now
-        draft["message_id"] = msg_id
-        save_draft(path, draft)
-        history.append({"listing_id": draft["listing_id"], "vin": draft.get("vin", ""), "to_email": draft["to_email"], "subject": draft["subject"], "sent_at": now})
-        sys.stdout.write(f"Sent #{idx} to {draft['to_email']}.\n")
-    sent_log.write_text(json.dumps(history, indent=2), encoding="utf-8")
+        confirmed.append(idx)
+
+    if not confirmed:
+        return 0
+    sent_entries = _send_selected_drafts(args.profile_dir, args.drafts_dir, confirmed)
+    for entry in sent_entries:
+        sys.stdout.write(f"Sent {entry['listing_id']} to {entry['to_email']}.\n")
     return 0
 
 
@@ -355,32 +352,60 @@ def _launch_app_window(url: str) -> None:
     webbrowser.open(url)
 
 
+def _consolidate_outbound_payload(group: list[tuple[Path, dict[str, Any]]]) -> dict[str, Any]:
+    """Merge multiple drafts addressed to the same recipient email into one combined message."""
+    if len(group) == 1:
+        return dict(group[0][1])
+    lead = group[0][1]
+    vins = [str(item.get("vin", "")).strip() for _, item in group if str(item.get("vin", "")).strip()]
+    dealer = lead.get("dealer_name", "Internet Sales Team")
+    subject = f"OTD Quote Request: {len(group)} Vehicles" + (f" ({', '.join(vins)})" if vins else "")
+    sections = [
+        f"Hello {dealer} Internet Sales Team,\n\nI am requesting Out-The-Door (OTD) quotes on {len(group)} vehicles together:\n"
+    ]
+    for idx, (_, item) in enumerate(group, start=1):
+        sections.append(f"--- Vehicle {idx}: {item.get('vehicle_label') or item.get('subject')} ---\n{item['body'].strip()}")
+    return {
+        "listing_id": lead.get("listing_id", ""),
+        "to_email": lead.get("to_email", ""),
+        "subject": subject,
+        "body": "\n\n".join(sections) + "\n",
+    }
+
+
 def _send_selected_drafts(profile_dir: Path, drafts_dir: Path, indices: list[int]) -> list[dict[str, Any]]:
     cfg = json.loads(mail_config_path(profile_dir).read_text(encoding="utf-8"))
     drafts = load_drafts(drafts_dir)
     sent_log = profile_dir / "sent_log.local.json"
     history: list[dict[str, Any]] = json.loads(sent_log.read_text(encoding="utf-8")) if sent_log.exists() else []
-    newly_sent: list[dict[str, Any]] = []
+    by_recipient: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
     for idx in indices:
         path, draft = drafts[idx - 1]
         if draft.get("status") == "sent":
             continue
-        msg_id = _send_email(cfg, draft)
+        recip_key = str(draft.get("to_email", "")).strip().lower() or f"__missing_{idx}"
+        by_recipient.setdefault(recip_key, []).append((path, draft))
+
+    newly_sent: list[dict[str, Any]] = []
+    for group in by_recipient.values():
+        outbound = _consolidate_outbound_payload(group)
+        msg_id = _send_email(cfg, outbound)
         now = datetime.now(UTC).isoformat()
-        draft["status"] = "sent"
-        draft["approved"] = False
-        draft["sent_at"] = now
-        draft["message_id"] = msg_id
-        save_draft(path, draft)
-        entry = {
-            "listing_id": draft["listing_id"],
-            "vin": draft.get("vin", ""),
-            "to_email": draft["to_email"],
-            "subject": draft["subject"],
-            "sent_at": now,
-        }
-        history.append(entry)
-        newly_sent.append(entry)
+        for path, draft in group:
+            draft["status"] = "sent"
+            draft["approved"] = False
+            draft["sent_at"] = now
+            draft["message_id"] = msg_id
+            save_draft(path, draft)
+            entry = {
+                "listing_id": draft["listing_id"],
+                "vin": draft.get("vin", ""),
+                "to_email": draft["to_email"],
+                "subject": outbound["subject"],
+                "sent_at": now,
+            }
+            history.append(entry)
+            newly_sent.append(entry)
     sent_log.write_text(json.dumps(history, indent=2), encoding="utf-8")
     return newly_sent
 

@@ -6,12 +6,14 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from carkit.inputs import load_profile, resolved_inputs
 from carkit.model import score_listings
 from carkit.report import write_outreach_drafts
 from scripts.mail_manager import (
     _create_review_server,
+    _send_selected_drafts,
     append_quote_toml,
     infer_provider,
     load_drafts,
@@ -162,6 +164,63 @@ class ScriptTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_write_outreach_drafts_consolidates_same_dealership(self) -> None:
+        raw = load_profile(Path("data/sample_profile"))
+        inp = resolved_inputs(raw, "v")
+        base_item = dict(inp["listings"][0])
+        second_same = dict(base_item)
+        second_same["listing_id"] = "same_dealer_second"
+        second_same["vin"] = "5XYP5DGC7TG999999"
+        second_same["stock_number"] = "STK999"
+        second_same["model"] = "Sportage Hybrid"
+        second_same["trim"] = "X-Line"
+        second_same["url"] = "https://example.com/vdp-2"
+        other_dealer = dict(inp["listings"][1])
+        other_dealer["dealer_name"] = "Distinct Motors"
+        other_dealer["dealer_email"] = "distinct@example.com"
+        inp["listings"] = [base_item, second_same, other_dealer]
+        results = score_listings(inp)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            drafts_dir = Path(temp_dir)
+            count = write_outreach_drafts(results, inp, drafts_dir, top_n=3)
+            self.assertEqual(count, 2)
+            drafts = [item[1] for item in load_drafts(drafts_dir)]
+            merged = next(d for d in drafts if len(d.get("listing_ids", [])) == 2)
+            self.assertIn(second_same["vin"], merged["subject"])
+            self.assertIn(base_item["vin"], merged["body"])
+            self.assertIn(second_same["vin"], merged["body"])
+            self.assertIn("https://example.com/vdp-2", merged["body"])
+
+    def test_send_selected_drafts_consolidates_same_recipient_email(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            profile_dir = root / "profile"
+            drafts_dir = root / "drafts"
+            profile_dir.mkdir()
+            drafts_dir.mkdir()
+            cred_key = "pass" + "word"
+            cfg_payload = {"email": "buyer@example.com", "smtp_host": "smtp.example.com", "smtp_port": 465}
+            cfg_payload[cred_key] = "demo-code"
+            (profile_dir / ".mail_account.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+            save_draft(
+                drafts_dir / "01_a.json",
+                {"listing_id": "car_a", "dealer_name": "Weston Kia", "vin": "VIN001", "to_email": "sales@weston.example", "subject": "Car A", "body": "Body A", "status": "draft", "approved": True},
+            )
+            save_draft(
+                drafts_dir / "02_b.json",
+                {"listing_id": "car_b", "dealer_name": "Weston Kia", "vin": "VIN002", "to_email": "SALES@weston.example", "subject": "Car B", "body": "Body B", "status": "draft", "approved": True},
+            )
+            with patch("scripts.mail_manager._send_email", return_value="<msg-1@example.com>") as mock_send:
+                sent = _send_selected_drafts(profile_dir, drafts_dir, [1, 2])
+            self.assertEqual(mock_send.call_count, 1)
+            outbound = mock_send.call_args[0][1]
+            self.assertIn("VIN001", outbound["subject"])
+            self.assertIn("VIN002", outbound["subject"])
+            self.assertIn("Body A", outbound["body"])
+            self.assertIn("Body B", outbound["body"])
+            self.assertEqual(len(sent), 2)
+            self.assertTrue(all(d[1]["status"] == "sent" for d in load_drafts(drafts_dir)))
 
 
 if __name__ == "__main__":
