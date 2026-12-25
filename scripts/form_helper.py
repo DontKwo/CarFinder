@@ -62,10 +62,40 @@ class _FormExtractor(HTMLParser):
         self.in_form = False
         self.form_index = -1
         self.forms: list[dict[str, Any]] = []
+        self.loose_fields: list[dict[str, Any]] = []
         self.labels_by_for: dict[str, str] = {}
         self.cross_origin_iframes = 0
         self._active_label_for: str | None = None
         self._active_label_chunks: list[str] = []
+
+    def _build_field_record(self, tag_lower: str, attr_map: dict[str, str]) -> dict[str, Any]:
+        placeholder = attr_map.get("placeholder", "").strip()
+        style_lower = attr_map.get("style", "").replace(" ", "").lower()
+        class_tokens = attr_map.get("class", "").lower().split()
+        hidden_style = (
+            "display:none" in style_lower
+            or "visibility:hidden" in style_lower
+            or "opacity:0" in style_lower
+            or "-9999" in style_lower
+            or "honeypot" in attr_map.get("class", "").lower()
+        )
+        return {
+            "tag": tag_lower,
+            "type": attr_map.get("type", "textarea" if tag_lower == "textarea" else "select" if tag_lower == "select" else "text").lower(),
+            "name": attr_map.get("name", "").strip(),
+            "id": attr_map.get("id", "").strip(),
+            "placeholder": placeholder,
+            "aria_label": attr_map.get("aria-label", "").strip(),
+            "autocomplete": attr_map.get("autocomplete", "").strip().lower(),
+            "required": (
+                "required" in attr_map
+                or attr_map.get("aria-required", "").lower() == "true"
+                or "*" in placeholder
+                or "req" in class_tokens
+            ),
+            "max_length": _parse_max_length(attr_map),
+            "hidden_style": hidden_style,
+        }
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {attr_key.lower(): (attr_val or "") for attr_key, attr_val in attrs}
@@ -81,34 +111,12 @@ class _FormExtractor(HTMLParser):
             self.in_form = True
             self.form_index += 1
             self.forms.append({"action": attr_map.get("action", ""), "fields": []})
-        elif self.in_form and tag_lower in ("input", "textarea", "select"):
-            placeholder = attr_map.get("placeholder", "").strip()
-            style_lower = attr_map.get("style", "").replace(" ", "").lower()
-            hidden_style = (
-                "display:none" in style_lower
-                or "visibility:hidden" in style_lower
-                or "opacity:0" in style_lower
-                or "-9999" in style_lower
-                or "honeypot" in attr_map.get("class", "").lower()
-            )
-            self.forms[self.form_index]["fields"].append(
-                {
-                    "tag": tag_lower,
-                    "type": attr_map.get("type", "textarea" if tag_lower == "textarea" else "select" if tag_lower == "select" else "text").lower(),
-                    "name": attr_map.get("name", "").strip(),
-                    "id": attr_map.get("id", "").strip(),
-                    "placeholder": placeholder,
-                    "aria_label": attr_map.get("aria-label", "").strip(),
-                    "autocomplete": attr_map.get("autocomplete", "").strip().lower(),
-                    "required": (
-                        "required" in attr_map
-                        or attr_map.get("aria-required", "").lower() == "true"
-                        or "*" in placeholder
-                    ),
-                    "max_length": _parse_max_length(attr_map),
-                    "hidden_style": hidden_style,
-                }
-            )
+        elif tag_lower in ("input", "textarea", "select"):
+            rec = self._build_field_record(tag_lower, attr_map)
+            if self.in_form:
+                self.forms[self.form_index]["fields"].append(rec)
+            else:
+                self.loose_fields.append(rec)
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -398,6 +406,12 @@ def parse_html_form_fields(html_text: str, page_url: str, draft: dict[str, Any],
         roles = {_map_field_role(f, parser.labels_by_for.get(f["id"], ""))[0] for f in visible}
         if roles & {"email", "first_name", "full_name", "message"} and len(visible) >= len(best_fields):
             best_fields = visible
+
+    if not best_fields and parser.loose_fields:
+        visible_loose = [f for f in parser.loose_fields if not _is_honeypot_or_ignored(f)]
+        loose_roles = {_map_field_role(f, parser.labels_by_for.get(f["id"], ""))[0] for f in visible_loose}
+        if (loose_roles & {"email", "message"}) and len(visible_loose) >= 2:
+            best_fields = visible_loose
 
     discovered_contact = ""
     if not best_fields:
@@ -1003,6 +1017,7 @@ _AUTOFILL_BODY_JS = """
   const radioSelected = new Set();
   const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
   const setNative = (el, val) => {
+    el.dispatchEvent(new FocusEvent("focus", { bubbles: false }));
     el.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     el.focus();
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
@@ -1165,11 +1180,16 @@ def _build_post_fill_validation_script(compact_300: str, compact_250: str) -> st
     payload = json.dumps({"compact_300": compact_300, "compact_250": compact_250})
     return f"""(() => {{
   const cfg = {payload};
-  const formRoot = Array.from(document.querySelectorAll("form")).find(f => f.querySelector("textarea, input[type='email']")) || document;
+  const formRoot = (
+    Array.from(document.querySelectorAll("form, .dealerOnform, [class*='contact-form' i], [id*='ContactSales' i]")).find(
+      f => !f.closest("header, nav, footer") && f.querySelector("textarea, input[type='email']")
+    ) || document
+  );
   const errRx = /character limit|too long|exceed|invalid|required|please enter|must be|maximum/i;
   const findErrors = () => {{
     const msgs = [];
     for (const el of formRoot.querySelectorAll("input, textarea, select")) {{
+      if (el.closest("header, nav, footer")) continue;
       if (typeof el.checkValidity === "function" && !el.checkValidity() && el.validationMessage) {{
         msgs.push(el.validationMessage);
       }}
@@ -1178,6 +1198,7 @@ def _build_post_fill_validation_script(compact_300: str, compact_250: str) -> st
       }}
     }}
     for (const errEl of formRoot.querySelectorAll(".field-validation-error, .invalid-feedback, .error-message, [role='alert']")) {{
+      if (errEl.closest("header, nav, footer")) continue;
       const rect = errEl.getBoundingClientRect();
       const text = (errEl.textContent || "").replace(/\\s+/g, " ").trim();
       if (rect.width > 0 && rect.height > 0 && errRx.test(text)) msgs.push(text);
@@ -1196,7 +1217,8 @@ def _build_post_fill_validation_script(compact_300: str, compact_250: str) -> st
         ta.value = nextText;
         ta.dispatchEvent(new Event("input", {{ bubbles: true }}));
         ta.dispatchEvent(new Event("change", {{ bubbles: true }}));
-        ta.dispatchEvent(new Event("blur", {{ bubbles: true }}));
+        ta.dispatchEvent(new FocusEvent("blur", {{ bubbles: false }}));
+        ta.dispatchEvent(new FocusEvent("focusout", {{ bubbles: true }}));
         adjusted = true;
       }}
     }}
@@ -1210,24 +1232,26 @@ def _build_submit_readiness_script() -> str:
     """Ensure deferred focusout lead-token requests and active AJAX settle before clicking Submit."""
     return """(() => {
   const busyAjax = Boolean(window.$ && typeof window.$.active === "number" && window.$.active > 0);
+  const pendingFormPlugin = Boolean(document.querySelector(".dealerOnform")) && typeof window.dealerOnFormSub === "undefined";
   const hasPendingToken = Boolean(
     window.DealeronLead &&
     window.DealeronLead.token &&
     window.DealeronLead.token.value == null
   );
   if (hasPendingToken && !busyAjax) {
-    const firstInput = Array.from(document.querySelectorAll("form input, form textarea, form select")).find(
-      el => el.value && el.getBoundingClientRect().width > 4
-    );
-    if (firstInput) {
-      firstInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    const filledInput = Array.from(
+      document.querySelectorAll("#field2, form input, form textarea, .dealerOnform input, [id^='field'], main input, main textarea")
+    ).find(el => !el.closest("header, nav, footer") && el.value && el.getBoundingClientRect().width > 4);
+    if (filledInput) {
+      filledInput.dispatchEvent(new FocusEvent("focus", { bubbles: false }));
+      filledInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     }
     if (typeof window.DealeronLead.begin === "function") {
       window.DealeronLead.begin();
     }
   }
-  const ready = document.readyState !== "loading" && !busyAjax && !hasPendingToken;
-  return { ready, readyState: document.readyState, busyAjax, hasPendingToken };
+  const ready = document.readyState !== "loading" && !busyAjax && !pendingFormPlugin && !hasPendingToken;
+  return { ready, readyState: document.readyState, busyAjax, pendingFormPlugin, hasPendingToken };
 })()"""
 
 
@@ -1255,31 +1279,75 @@ def _dismiss_cookie_banners_script() -> str:
 def _build_submit_button_coords_script() -> str:
     return """(() => {
   const rx = /^(submit|send|send message|send request|send inquiry|request quote|get quote|get e-?price|confirm availability|submit inquiry|submit form|let'?s talk)$/i;
-  const rankedForms = Array.from(document.querySelectorAll("form")).map(f => ({
-    form: f,
-    score: f.querySelectorAll("textarea, input[type='email'], input[name*='first' i], input[name*='comment' i]").length,
-  })).sort((a, b) => b.score - a.score);
-  const root = (rankedForms[0] && rankedForms[0].score > 0) ? rankedForms[0].form : document;
-  const candidates = Array.from(root.querySelectorAll("button[type='submit'], input[type='submit'], button"));
-  const target = candidates.find(el => {
-    if (el.disabled) return false;
-    const cs = window.getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 12 || rect.height < 12 || cs.display === "none" || cs.visibility === "hidden") return false;
-    const txt = (el.textContent || el.value || "").replace(/\\s+/g, " ").trim();
-    return el.type === "submit" || rx.test(txt);
-  });
-  if (!target) return null;
+  const ignoreRx = /\\b(search|close|menu|cookie|accept|deny|reject|decline|screen-reader|reset|cancel|clear)\\b/i;
+  const chromeSel = "header, nav, footer, .ca-banner, #ca-banner, [id*='cookie' i], [class*='cookie' i], [id*='consent' i], [class*='consent' i], #onetrust-banner-sdk";
+  const allContainers = [];
+  const collectRoots = (root, offsetX, offsetY, depth) => {
+    allContainers.push({ root, offsetX, offsetY });
+    if (depth > 3) return;
+    for (const host of root.querySelectorAll("*")) {
+      if (host.shadowRoot) collectRoots(host.shadowRoot, offsetX, offsetY, depth + 1);
+      if (host.tagName === "IFRAME") {
+        try {
+          if (host.contentDocument) {
+            const fr = host.getBoundingClientRect();
+            collectRoots(host.contentDocument, offsetX + fr.left, offsetY + fr.top, depth + 1);
+          }
+        } catch (_err) {
+          /* Cross-origin iframe */
+        }
+      }
+    }
+  };
+  collectRoots(document, 0, 0, 0);
+
+  const formRoots = [];
+  for (const ctx of allContainers) {
+    const forms = Array.from(ctx.root.querySelectorAll("form, .dealerOnform, [class*='contact-form' i], [id*='ContactSales' i]"));
+    for (const f of forms) {
+      if (f.closest && f.closest(chromeSel)) continue;
+      const score = f.querySelectorAll("textarea, input[type='email'], input[name*='first' i], input[name*='comment' i]").length;
+      if (score > 0) formRoots.push({ container: f, score, ctx });
+    }
+  }
+  formRoots.sort((a, b) => b.score - a.score);
+  const searchScopes = formRoots.length ? formRoots.map(r => ({ node: r.container, ctx: r.ctx })) : allContainers.map(ctx => ({ node: ctx.root, ctx }));
+
+  const candidates = [];
+  for (const scope of searchScopes) {
+    for (const el of scope.node.querySelectorAll("button[type='submit'], input[type='submit'], input[type='button'], button, [role='button']")) {
+      if (el.disabled) continue;
+      if (el.closest && el.closest(chromeSel)) continue;
+      const cs = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 12 || rect.height < 12 || cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+      const txt = (el.textContent || el.value || "").replace(/\\s+/g, " ").trim();
+      const meta = `${txt} ${el.id || ""} ${el.name || ""} ${el.className || ""} ${el.getAttribute("aria-label") || ""}`;
+      if (ignoreRx.test(meta)) continue;
+      let score = 0;
+      if (rx.test(txt)) score += 20;
+      if ((el.id || "").toLowerCase() === "submit" || (el.name || "").toLowerCase() === "submit") score += 10;
+      if ((el.type || "").toLowerCase() === "submit") score += 8;
+      if (el.closest && el.closest("form, .dealerOnform")) score += 6;
+      if (score >= 8) candidates.push({ el, score, rect, ctx: scope.ctx });
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  const chosen = candidates[0];
+  const target = chosen.el;
   target.scrollIntoView({ block: "center", inline: "center" });
   const box = target.getBoundingClientRect();
-  const cx = Math.round(box.left + box.width / 2);
-  const cy = Math.round(box.top + box.height / 2);
-  const topEl = document.elementFromPoint(cx, cy);
+  const localX = Math.round(box.left + box.width / 2);
+  const localY = Math.round(box.top + box.height / 2);
+  const viewX = Math.round(chosen.ctx.offsetX + localX);
+  const viewY = Math.round(chosen.ctx.offsetY + localY);
+  const topEl = chosen.ctx.root.elementFromPoint ? chosen.ctx.root.elementFromPoint(localX, localY) : document.elementFromPoint(viewX, viewY);
   const uncovered = Boolean(topEl && (topEl === target || target.contains(topEl)));
   if (!uncovered) {
     target.click();
   }
-  return { x: cx, y: cy, uncovered };
+  return { x: viewX, y: viewY, uncovered };
 })()"""
 
 
@@ -1294,7 +1362,9 @@ def _build_post_submit_confirm_script(pre_url: str) -> str:
   const confirmRx = /thank you|thanks for|we received|we've received|will be in touch|will contact|get back to you|message sent|has been sent|has been submitted|your inquiry|inquiry sent|request submitted|successfully submitted|confirmation/i;
   const captchaChallenge = Boolean(document.querySelector("iframe[src*='recaptcha/api2/bframe'], .g-recaptcha:not([style*='display: none']), iframe[src*='turnstile']"));
   const bodyText = (document.body ? document.body.innerText : "").replace(/\\s+/g, " ").trim();
-  const forms = Array.from(document.querySelectorAll("form")).filter(f => f.querySelector("textarea, input[type='email']"));
+  const forms = Array.from(document.querySelectorAll("form, .dealerOnform, [class*='contact-form' i], [id*='ContactSales' i]")).filter(
+    f => !f.closest("header, nav, footer") && f.querySelector("textarea, input[type='email']")
+  );
   const formVisible = forms.some(f => {{
     const r = f.getBoundingClientRect();
     return r.width > 20 && r.height > 20 && window.getComputedStyle(f).display !== "none";

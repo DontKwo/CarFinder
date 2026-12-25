@@ -17,6 +17,8 @@ from carkit.negotiation import compute_negotiation_targets
 from carkit.report import write_outreach_drafts, write_report
 from scripts.form_helper import (
     _build_browser_autofill_script,
+    _build_post_submit_confirm_script,
+    _build_submit_button_coords_script,
     _build_submit_readiness_script,
     _verify_submission_after_click,
     compact_message_for_limit,
@@ -759,9 +761,33 @@ class ScriptTests(unittest.TestCase):
 
         autofill_js = _build_browser_autofill_script(draft, contact_req_only, consent_acknowledged=True)
         self.assertIn('FocusEvent("focusout", { bubbles: true })', autofill_js)
+        self.assertIn('FocusEvent("focus", { bubbles: false })', autofill_js)
         readiness_js = _build_submit_readiness_script()
         self.assertIn("DealeronLead", readiness_js)
         self.assertIn("focusout", readiness_js)
+        self.assertIn(".dealerOnform", readiness_js)
+
+        formless_html = """<!doctype html><html><body>
+        <header><button type="submit" class="navsearch-button">Search</button></header>
+        <div class="dealerOnform" id="ContactSales">
+          <input type="text" id="field1" name="field1" placeholder="First Name" required>
+          <input type="text" id="field2" name="field2" placeholder="Last Name" required>
+          <input type="email" id="field4" name="field4" placeholder="Email" required>
+          <textarea id="field5" name="field5" placeholder="Comments"></textarea>
+          <input type="button" id="submit" name="submit" value="Submit">
+        </div></body></html>"""
+        formless_parsed = parse_html_form_fields(formless_html, "https://dealer.example.com/sales-contact-us.html", draft, contact_req_only)
+        self.assertEqual(formless_parsed["status"], "form_detected")
+        self.assertEqual(
+            [row["role"] for row in formless_parsed["fields"]],
+            ["first_name", "last_name", "email", "message"],
+        )
+        submit_js = _build_submit_button_coords_script()
+        self.assertIn("input[type='button']", submit_js)
+        self.assertIn("chromeSel", submit_js)
+        self.assertIn("search", submit_js)
+        confirm_js = _build_post_submit_confirm_script("https://dealer.example.com/sales-contact-us.html")
+        self.assertIn(".dealerOnform", confirm_js)
 
     def test_search_coverage_conquest_html_reply_and_followup_composer(self) -> None:
         html_msg = email.message.EmailMessage()
