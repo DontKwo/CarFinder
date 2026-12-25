@@ -4,6 +4,7 @@ import argparse
 import email
 import getpass
 import imaplib
+import importlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
 import webbrowser
@@ -24,6 +26,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+_form_helper = importlib.import_module("scripts.form_helper" if __package__ == "scripts" else "form_helper")
+fill_contact_form_in_browser = _form_helper.fill_contact_form_in_browser
+inspect_contact_form = _form_helper.inspect_contact_form
+resolve_form_url = _form_helper.resolve_form_url
 
 PROVIDER_SETTINGS: dict[str, dict[str, Any]] = {
     "gmail": {"smtp_host": "smtp.gmail.com", "smtp_port": 465, "imap_host": "imap.gmail.com", "imap_port": 993},
@@ -61,6 +68,75 @@ def infer_provider(address: str) -> str:
 def mail_config_path(profile_dir: Path) -> Path:
     """Return gitignored local email configuration path inside a profile folder."""
     return profile_dir / ".mail_account.json"
+
+
+def contact_config_path(profile_dir: Path) -> Path:
+    """Return gitignored local buyer contact path for form auto-fill inside a profile folder."""
+    return profile_dir / ".ui_contact.local.json"
+
+
+def load_contact_profile(profile_dir: Path) -> dict[str, str]:
+    """Load editable contact info (first/last name, email, phone, ZIP) from preferences and local overrides."""
+    buyer: dict[str, Any] = {}
+    prefs_path = profile_dir / "preferences.toml"
+    if prefs_path.exists():
+        with prefs_path.open("rb") as fh:
+            buyer = tomllib.load(fh).get("buyer", {})
+    full_name = str(buyer.get("buyer_name", "")).strip()
+    parts = full_name.split(maxsplit=1)
+    include_phone = bool(buyer.get("include_phone", True))
+    contact = {
+        "first_name": parts[0] if parts else "",
+        "last_name": parts[1] if len(parts) > 1 else "",
+        "email": str(buyer.get("buyer_email", "")).strip(),
+        "phone": str(buyer.get("buyer_phone", "")).strip() if include_phone else "",
+        "home_zip": str(buyer.get("home_zip", "")).strip(),
+    }
+    cfg_path = mail_config_path(profile_dir)
+    if not contact["email"] and cfg_path.exists():
+        try:
+            contact["email"] = str(json.loads(cfg_path.read_text(encoding="utf-8")).get("email", "")).strip()
+        except (OSError, ValueError):
+            contact["email"] = ""
+    local_path = contact_config_path(profile_dir)
+    if local_path.exists():
+        try:
+            overrides = json.loads(local_path.read_text(encoding="utf-8"))
+            for key in ("first_name", "last_name", "email", "phone", "home_zip"):
+                if key in overrides:
+                    contact[key] = str(overrides[key]).strip()
+        except (OSError, ValueError):
+            return contact
+    return contact
+
+
+def _rewrite_draft_signoff(body: str, full_name: str, phone: str) -> str:
+    """Update the trailing Thank-you signoff block while keeping the rest of the message intact."""
+    replacement = f"Thank you,\n{full_name or '[Your Name]'}"
+    if phone:
+        replacement += f"\n{phone}"
+    updated, count = re.subn(r"Thank you,\s*\n[^\n]*(?:\n[^\n]+)?\s*$", replacement + "\n", body.rstrip() + "\n")
+    return updated if count else body
+
+
+def save_contact_profile(profile_dir: Path, drafts_dir: Path, payload: dict[str, Any]) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Save contact details locally and refresh unsent draft signoffs."""
+    current = load_contact_profile(profile_dir)
+    for key in ("first_name", "last_name", "email", "phone"):
+        if key in payload:
+            current[key] = str(payload[key]).strip()
+    contact_config_path(profile_dir).write_text(json.dumps(current, indent=2), encoding="utf-8")
+
+    full_name = f"{current['first_name']} {current['last_name']}".strip()
+    updated_drafts: list[dict[str, Any]] = []
+    for path, draft in load_drafts(drafts_dir):
+        if draft.get("status") != "sent":
+            new_body = _rewrite_draft_signoff(draft.get("body", ""), full_name, current["phone"])
+            if new_body != draft.get("body"):
+                draft["body"] = new_body
+                save_draft(path, draft)
+        updated_drafts.append(draft)
+    return current, updated_drafts
 
 
 def load_drafts(drafts_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
@@ -426,11 +502,14 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
             return
 
         def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                return
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
@@ -446,7 +525,8 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                 with lock:
                     drafts = [item[1] for item in load_drafts(drafts_dir)]
                     account = _safe_account_summary(profile_dir)
-                initial_json = json.dumps({"account": account, "drafts": drafts}).replace("</", "<\\/")
+                    contact = load_contact_profile(profile_dir)
+                initial_json = json.dumps({"account": account, "contact": contact, "drafts": drafts}).replace("</", "<\\/")
                 html_bytes = _load_ui_asset("outreach_ui.html").decode("utf-8").replace(
                     '<script id="initial-state" type="application/json">{}</script>',
                     f'<script id="initial-state" type="application/json">{initial_json}</script>',
@@ -494,7 +574,8 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                 with lock:
                     drafts = [item[1] for item in load_drafts(drafts_dir)]
                     account = _safe_account_summary(profile_dir)
-                self._send_json(HTTPStatus.OK, {"account": account, "drafts": drafts})
+                    contact = load_contact_profile(profile_dir)
+                self._send_json(HTTPStatus.OK, {"account": account, "contact": contact, "drafts": drafts})
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown route."})
 
@@ -544,6 +625,33 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                             draft["approved"] = bool(body["approved"])
                         save_draft(path, draft)
                     self._send_json(HTTPStatus.OK, {"draft": draft})
+                    return
+
+                if route == "/api/contact/update":
+                    with lock:
+                        contact, updated_drafts = save_contact_profile(profile_dir, drafts_dir, body)
+                    self._send_json(HTTPStatus.OK, {"contact": contact, "drafts": updated_drafts})
+                    return
+
+                if route == "/api/form/inspect":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        idx = int(body["index"])
+                        _, draft = drafts[idx]
+                        contact = load_contact_profile(profile_dir)
+                    preview = inspect_contact_form(draft, contact)
+                    self._send_json(HTTPStatus.OK, {"form_preview": preview})
+                    return
+
+                if route == "/api/form/fill":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        idx = int(body["index"])
+                        _, draft = drafts[idx]
+                        contact = load_contact_profile(profile_dir)
+                    target_url = str(body.get("form_url") or resolve_form_url(draft)).strip()
+                    result = fill_contact_form_in_browser(target_url, draft, contact, _find_chromium_app_browser())
+                    self._send_json(HTTPStatus.OK, result)
                     return
 
                 if route == "/api/draft/approve-all":

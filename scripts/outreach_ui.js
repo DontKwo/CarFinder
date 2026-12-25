@@ -3,7 +3,9 @@
 
   const state = {
     account: { connected: false, email: "", provider: "" },
+    contact: { first_name: "", last_name: "", email: "", phone: "", home_zip: "" },
     drafts: [],
+    formPreviews: {},
     selectedIndex: 0,
     dirty: false,
     busy: false,
@@ -57,6 +59,7 @@
     const accountPillText = createNode("span", { class: "ui-icon-morph", id: "account-pill-text", text: "Checking email setup..." });
     const accountPill = createNode("span", { class: "account-pill", id: "account-pill", "data-connected": "false" }, [accountPillText]);
 
+    const btnToggleContact = makeButton("btn-toggle-contact", "Contact Info", "Edit your name, email, and phone used for forms", "ui-btn-subtle", "frequent");
     const btnToggleSetup = makeButton("btn-toggle-setup", "Email Setup", "Open or hide email account setup", "ui-btn-subtle", "frequent");
     const btnTheme = makeButton("btn-theme", "Theme", "Switch light or dark theme", "", "frequent");
     const btnCloseTop = makeButton("btn-close-top", "Done & Close", "Close review window and return to assistant", "", "frequent");
@@ -66,7 +69,39 @@
         createNode("h1", { text: "Quote Email Review" }),
         accountPill,
       ]),
-      createNode("div", { class: "topbar-actions" }, [btnToggleSetup, btnTheme, btnCloseTop]),
+      createNode("div", { class: "topbar-actions" }, [btnToggleContact, btnToggleSetup, btnTheme, btnCloseTop]),
+    ]);
+
+    const btnHideContact = makeButton("btn-hide-contact", "Hide Contact Info", "Collapse your contact details panel", "", "frequent");
+    const inputFirstName = createNode("input", { id: "input-first-name", type: "text", placeholder: "First name" });
+    const inputLastName = createNode("input", { id: "input-last-name", type: "text", placeholder: "Last name" });
+    const inputContactEmail = createNode("input", { id: "input-contact-email", type: "email", placeholder: "Reply email for dealer forms" });
+    const inputContactPhone = createNode("input", { id: "input-contact-phone", type: "tel", placeholder: "Optional phone number" });
+    const btnSaveContact = makeButton("btn-save-contact", "Save Contact Info", "Save your name, email, and phone for form fills and message signoffs", "ui-btn-primary", "frequent", "submit");
+    const contactStatus = createNode("div", { class: "status-banner", id: "contact-status", role: "status", hidden: true });
+
+    const contactForm = createNode("form", { class: "contact-form", id: "contact-form" }, [
+      createNode("div", { class: "field-group" }, [createNode("label", { for: "input-first-name", text: "First Name" }), inputFirstName]),
+      createNode("div", { class: "field-group" }, [createNode("label", { for: "input-last-name", text: "Last Name" }), inputLastName]),
+      createNode("div", { class: "field-group" }, [createNode("label", { for: "input-contact-email", text: "Your Reply Email (For Forms)" }), inputContactEmail]),
+      createNode("div", { class: "field-group" }, [createNode("label", { for: "input-contact-phone", text: "Phone Number (Optional)" }), inputContactPhone]),
+      createNode("div", {}, [btnSaveContact]),
+    ]);
+
+    const contactWrap = createNode("section", { class: "ui-expand-morph", id: "contact-drawer-wrap", "data-open": "false" }, [
+      createNode("div", { class: "ui-expand-morph-inner" }, [
+        createNode("div", { class: "setup-drawer" }, [
+          createNode("div", { class: "setup-header" }, [
+            createNode("p", {
+              class: "setup-intro",
+              text: "Saved locally only to pre-fill dealer web contact forms and update message signoffs. No email sign-in or app passcode required.",
+            }),
+            btnHideContact,
+          ]),
+          contactForm,
+          contactStatus,
+        ]),
+      ]),
     ]);
 
     const btnHideSetup = makeButton("btn-hide-setup", "Hide Setup", "Collapse the email setup panel", "", "frequent");
@@ -182,6 +217,32 @@
       hidden: true,
       text: "Click Open Listing or Dealer Contact Form above to find the link or salesperson email, then paste it above or use More options to copy the formatted text.",
     });
+    const formBadge = createNode("span", { class: "status-tag", id: "form-badge", "data-state": "approved", text: "Form Detected" });
+    const formUrlLink = createNode("a", {
+      class: "link-btn",
+      id: "form-url-link",
+      href: "#form",
+      title: "Open the detected dealer contact form page in your default browser",
+      text: "Open Form Page",
+    });
+    const btnFillForm = makeButton(
+      "btn-fill-form",
+      "Fill Contact Form in Browser",
+      "Open the contact form in your browser and auto-fill the boxes shown below",
+      "ui-btn-primary",
+      "rare"
+    );
+    const formNote = createNode("p", { class: "hint-text", id: "form-note", text: "Checking dealer contact form..." });
+    const formPreviewGrid = createNode("div", { class: "form-preview-grid", id: "form-preview-grid" });
+    const formPreviewCard = createNode("div", { class: "form-preview-card", id: "form-preview-card", hidden: true }, [
+      createNode("div", { class: "form-preview-head" }, [
+        createNode("div", { class: "form-preview-title" }, [formBadge, formUrlLink]),
+        btnFillForm,
+      ]),
+      formNote,
+      formPreviewGrid,
+    ]);
+
     const fieldSubject = createNode("input", { id: "field-subject", type: "text" });
     const fieldBody = createNode("textarea", { id: "field-body" });
     const fieldAiNote = createNode("input", {
@@ -201,6 +262,7 @@
         fieldTo,
         missingEmailHint,
       ]),
+      formPreviewCard,
       createNode("div", { class: "field-group" }, [
         createNode("label", { for: "field-subject", text: "Subject" }),
         fieldSubject,
@@ -259,6 +321,7 @@
     ]);
 
     root.appendChild(topbar);
+    root.appendChild(contactWrap);
     root.appendChild(setupWrap);
     root.appendChild(mainWorkspace);
     root.appendChild(footerBar);
@@ -269,9 +332,25 @@
       mainWorkspace: mainWorkspace,
       accountPill: accountPill,
       accountPillText: accountPillText,
+      btnToggleContact: btnToggleContact,
+      btnHideContact: btnHideContact,
+      contactWrap: contactWrap,
+      contactForm: contactForm,
+      inputFirstName: inputFirstName,
+      inputLastName: inputLastName,
+      inputContactEmail: inputContactEmail,
+      inputContactPhone: inputContactPhone,
+      btnSaveContact: btnSaveContact,
+      contactStatus: contactStatus,
       btnToggleSetup: btnToggleSetup,
       btnHideSetup: btnHideSetup,
       setupWrap: setupWrap,
+      formPreviewCard: formPreviewCard,
+      formBadge: formBadge,
+      formUrlLink: formUrlLink,
+      btnFillForm: btnFillForm,
+      formNote: formNote,
+      formPreviewGrid: formPreviewGrid,
       btnOpenGmailSignup: btnOpenGmailSignup,
       btnOpenOutlookSignup: btnOpenOutlookSignup,
       btnOpenTwoStep: btnOpenTwoStep,
@@ -376,7 +455,36 @@
     return num > 0 ? `$${Math.round(num).toLocaleString("en-US")}` : "N/A";
   }
 
+  function hasEmailRecipients() {
+    return state.drafts.some(function (draft) {
+      return Boolean((draft.to_email || "").trim()) && draft.status !== "sent";
+    });
+  }
+
+  function renderContactFields() {
+    elements.inputFirstName.value = state.contact.first_name || "";
+    elements.inputLastName.value = state.contact.last_name || "";
+    elements.inputContactEmail.value = state.contact.email || "";
+    elements.inputContactPhone.value = state.contact.phone || "";
+  }
+
   function renderAccount() {
+    const emailMode = hasEmailRecipients();
+    elements.btnToggleSetup.hidden = !emailMode;
+    elements.btnSendApproved.hidden = !emailMode;
+
+    if (!emailMode) {
+      elements.accountPill.dataset.connected = "true";
+      elements.accountPillText.textContent = "Contact Form Mode";
+      elements.accountPillText.dataset.changing = "false";
+      if (!state.initializedDrawer) {
+        elements.setupWrap.dataset.open = "false";
+        elements.contactWrap.dataset.open = String(!(state.contact.first_name && state.contact.email));
+        state.initializedDrawer = true;
+      }
+      return;
+    }
+
     elements.accountPill.dataset.connected = String(Boolean(state.account.connected));
     const labelText = state.account.connected
       ? `Signed in: ${state.account.email}`
@@ -386,6 +494,7 @@
       elements.accountPillText.dataset.changing = "false";
       if (!state.initializedDrawer) {
         elements.setupWrap.dataset.open = String(!state.account.connected);
+        elements.contactWrap.dataset.open = "false";
         state.initializedDrawer = true;
       }
       return;
@@ -488,7 +597,12 @@
     elements.fieldSubject.value = draft.subject || "";
     elements.fieldBody.value = draft.body || "";
     elements.fieldAiNote.value = draft.ai_revision_note || "";
-    elements.missingEmailHint.hidden = Boolean((draft.to_email || "").trim());
+    const hasToEmail = Boolean((draft.to_email || "").trim());
+    elements.missingEmailHint.hidden = hasToEmail;
+    elements.formPreviewCard.hidden = hasToEmail || isSent;
+    if (!hasToEmail && !isSent) {
+      loadAndRenderFormPreview(state.selectedIndex);
+    }
 
     elements.fieldTo.disabled = isSent;
     elements.fieldSubject.disabled = isSent;
@@ -498,6 +612,57 @@
     elements.btnSkip.disabled = isSent;
     elements.btnSaveDraft.disabled = isSent;
     state.dirty = false;
+  }
+
+  function renderFormPreviewData(preview) {
+    elements.formBadge.textContent = preview.badge || "Form Detected";
+    elements.formBadge.dataset.state = preview.has_captcha ? "revise" : "approved";
+    if (preview.form_url) {
+      elements.formUrlLink.href = preview.form_url;
+      elements.formUrlLink.hidden = false;
+    } else {
+      elements.formUrlLink.hidden = true;
+    }
+    elements.formNote.textContent = preview.note || "";
+    elements.formPreviewGrid.textContent = "";
+    (preview.fields || []).forEach(function (item) {
+      const keyNode = createNode("span", { class: "form-field-key", text: item.label || item.name });
+      let displayVal = String(item.value || "");
+      if (item.role === "message" && displayVal.length > 140) {
+        displayVal = `${displayVal.slice(0, 140).replace(/\s+/g, " ")}... (full Formatted Message below)`;
+      }
+      const valNode = createNode("span", { class: "form-field-val", text: displayVal });
+      elements.formPreviewGrid.appendChild(keyNode);
+      elements.formPreviewGrid.appendChild(valNode);
+    });
+    elements.btnFillForm.disabled = !preview.form_url;
+  }
+
+  async function loadAndRenderFormPreview(index) {
+    const draft = state.drafts[index];
+    if (!draft) return;
+    const contactSig = `${state.contact.first_name}|${state.contact.last_name}|${state.contact.email}|${state.contact.phone}|${draft.body.length}`;
+    const cacheKey = `${draft.listing_id}:${contactSig}`;
+    if (state.formPreviews[cacheKey]) {
+      renderFormPreviewData(state.formPreviews[cacheKey]);
+      return;
+    }
+    elements.formBadge.textContent = "Checking Form...";
+    elements.formNote.textContent = "Inspecting dealer contact page for form boxes...";
+    elements.formPreviewGrid.textContent = "";
+    try {
+      const data = await apiRequest("/api/form/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ index: index }),
+      });
+      if (state.selectedIndex !== index) return;
+      state.formPreviews[cacheKey] = data.form_preview;
+      renderFormPreviewData(data.form_preview);
+    } catch (err) {
+      elements.formBadge.textContent = "Form Ready";
+      elements.formNote.textContent = err.message || "Click Open Form Page to inspect in your browser.";
+    }
   }
 
   async function saveDraftToServer(overrides) {
@@ -614,6 +779,11 @@
     elements.mainWorkspace.removeAttribute("inert");
   }
 
+  function toggleContactDrawer(forceState) {
+    const nextOpen = typeof forceState === "boolean" ? forceState : elements.contactWrap.dataset.open !== "true";
+    elements.contactWrap.dataset.open = String(nextOpen);
+  }
+
   function toggleSetupDrawer(forceState) {
     const nextOpen = typeof forceState === "boolean" ? forceState : elements.setupWrap.dataset.open !== "true";
     elements.setupWrap.dataset.open = String(nextOpen);
@@ -626,13 +796,84 @@
   }
 
   function bindEvents() {
+    [elements.linkListing, elements.linkDealerContact, elements.formUrlLink].forEach(function (anchor) {
+      anchor.addEventListener("click", async function (event) {
+        const href = anchor.getAttribute("href") || "";
+        if (!href.startsWith("https://")) return;
+        event.preventDefault();
+        await openExternalUrl(href, "");
+      });
+    });
+
     [elements.fieldTo, elements.fieldSubject, elements.fieldBody, elements.fieldAiNote].forEach(function (input) {
       input.addEventListener("input", function () {
         state.dirty = true;
         if (input === elements.fieldTo) {
-          elements.missingEmailHint.hidden = Boolean(elements.fieldTo.value.trim());
+          const hasTo = Boolean(elements.fieldTo.value.trim());
+          elements.missingEmailHint.hidden = hasTo;
+          elements.formPreviewCard.hidden = hasTo;
+          renderAccount();
         }
       });
+    });
+
+    elements.btnToggleContact.addEventListener("click", function () {
+      toggleContactDrawer();
+    });
+
+    elements.btnHideContact.addEventListener("click", function () {
+      toggleContactDrawer(false);
+    });
+
+    elements.contactForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      elements.btnSaveContact.disabled = true;
+      try {
+        const res = await apiRequest("/api/contact/update", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            first_name: elements.inputFirstName.value.trim(),
+            last_name: elements.inputLastName.value.trim(),
+            email: elements.inputContactEmail.value.trim(),
+            phone: elements.inputContactPhone.value.trim(),
+          }),
+        });
+        state.contact = res.contact;
+        state.drafts = res.drafts;
+        state.formPreviews = {};
+        renderContactFields();
+        renderAccount();
+        renderSidebar();
+        renderEditor();
+        pulseConfirm(elements.btnSaveContact);
+        showStatus(elements.contactStatus, "Saved your name, email, and phone for form fills and quote signoffs.", "success");
+      } catch (err) {
+        showStatus(elements.contactStatus, err.message, "error");
+      } finally {
+        elements.btnSaveContact.disabled = false;
+      }
+    });
+
+    elements.btnFillForm.addEventListener("click", async function () {
+      await saveCurrentIfDirty();
+      elements.btnFillForm.disabled = true;
+      elements.btnFillForm.textContent = "Filling Form...";
+      try {
+        const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
+        const res = await apiRequest("/api/form/fill", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ index: state.selectedIndex, form_url: formHref }),
+        });
+        pulseConfirm(elements.btnFillForm);
+        showStatus(elements.globalStatus, res.message, res.has_captcha ? "info" : "success");
+      } catch (err) {
+        showStatus(elements.globalStatus, err.message, "error");
+      } finally {
+        elements.btnFillForm.disabled = false;
+        elements.btnFillForm.textContent = "Fill Contact Form in Browser";
+      }
     });
 
     elements.btnToggleSetup.addEventListener("click", function () {
@@ -848,7 +1089,9 @@
         const preloaded = JSON.parse(initialTag.textContent);
         if (Array.isArray(preloaded.drafts)) {
           state.account = preloaded.account || state.account;
+          state.contact = preloaded.contact || state.contact;
           state.drafts = preloaded.drafts;
+          renderContactFields();
           renderAccount();
           renderSidebar();
           renderEditor();
@@ -860,7 +1103,9 @@
     try {
       const data = await apiRequest("/api/state", { method: "GET" });
       state.account = data.account;
+      state.contact = data.contact || state.contact;
       state.drafts = data.drafts;
+      renderContactFields();
       renderAccount();
       renderSidebar();
       renderEditor();

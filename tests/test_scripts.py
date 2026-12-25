@@ -11,13 +11,16 @@ from unittest.mock import patch
 from carkit.inputs import load_profile, resolved_inputs
 from carkit.model import score_listings
 from carkit.report import write_outreach_drafts
+from scripts.form_helper import parse_html_form_fields
 from scripts.mail_manager import (
     _create_review_server,
     _send_selected_drafts,
     append_quote_toml,
     infer_provider,
+    load_contact_profile,
     load_drafts,
     parse_dealer_reply,
+    save_contact_profile,
     save_draft,
 )
 from scripts.scrape_listing import extract_listing_fields
@@ -221,6 +224,125 @@ class ScriptTests(unittest.TestCase):
             self.assertIn("Body B", outbound["body"])
             self.assertEqual(len(sent), 2)
             self.assertTrue(all(d[1]["status"] == "sent" for d in load_drafts(drafts_dir)))
+
+    def test_parse_html_form_fields_static_and_dynamic(self) -> None:
+        draft = {
+            "listing_id": "d1",
+            "dealer_name": "Sample Kia",
+            "buyer_name": "Alex Buyer",
+            "buyer_email": "alex@example.com",
+            "buyer_phone": "555-0100",
+            "buyer_zip": "98029",
+            "body": "Requesting OTD pricing.",
+        }
+        contact = {
+            "first_name": "Alex",
+            "last_name": "Buyer",
+            "email": "alex@example.com",
+            "phone": "555-0100",
+            "home_zip": "98029",
+        }
+        static_html = """<!doctype html><html><body>
+        <form>
+          <input type="text" name="FirstName" required>
+          <input type="text" name="LastName" required>
+          <input type="email" name="Email" required>
+          <input type="tel" name="Phone">
+          <input type="text" name="Zip">
+          <textarea name="Comments"></textarea>
+          <input type="text" name="fax_number">
+          <input type="text" name="address_line3">
+        </form>
+        <div class="g-recaptcha"></div>
+        </body></html>"""
+        parsed = parse_html_form_fields(static_html, "https://dealer.example.com/contactus.aspx", draft, contact)
+        self.assertEqual(parsed["status"], "form_detected")
+        self.assertTrue(parsed["has_captcha"])
+        roles = [row["role"] for row in parsed["fields"]]
+        self.assertEqual(roles, ["first_name", "last_name", "email", "phone", "zip", "message"])
+        values = {row["role"]: row["value"] for row in parsed["fields"]}
+        self.assertEqual(values["first_name"], "Alex")
+        self.assertEqual(values["zip"], "98029")
+        self.assertEqual(values["message"], "Requesting OTD pricing.")
+
+        dynamic_html = '<html><body><a href="/contactus">Contact Dealer</a></body></html>'
+        dyn = parse_html_form_fields(dynamic_html, "https://dealer.example.com/vdp.htm", draft, contact)
+        self.assertEqual(dyn["status"], "dynamic_form")
+        self.assertEqual(dyn["form_url"], "https://dealer.example.com/contactus")
+        self.assertEqual(len(dyn["fields"]), 6)
+
+    def test_contact_profile_and_review_server_form_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            profile_dir = root / "profile"
+            drafts_dir = root / "drafts"
+            profile_dir.mkdir(parents=True)
+            drafts_dir.mkdir(parents=True)
+            (profile_dir / "preferences.toml").write_text(
+                '[buyer]\nbuyer_name = "Initial User"\nhome_zip = "98029"\n',
+                encoding="utf-8",
+            )
+            save_draft(
+                drafts_dir / "01_dealer.json",
+                {
+                    "listing_id": "d1",
+                    "dealer_name": "Dealer One",
+                    "dealer_contact_url": "https://dealer.example.com/contact",
+                    "to_email": "",
+                    "subject": "OTD Request",
+                    "body": "Hello,\nPlease quote VIN123.\nThank you,\nInitial User\nZIP 98029\n",
+                    "buyer_name": "Initial User",
+                    "buyer_zip": "98029",
+                    "approved": False,
+                    "status": "draft",
+                },
+            )
+            contact, updated = save_contact_profile(
+                profile_dir,
+                drafts_dir,
+                {"first_name": "Casey", "last_name": "Park", "email": "casey@example.com", "phone": "555-0142"},
+            )
+            self.assertEqual(contact["first_name"], "Casey")
+            loaded = load_contact_profile(profile_dir)
+            self.assertEqual(loaded["last_name"], "Park")
+            self.assertEqual(loaded["email"], "casey@example.com")
+            self.assertEqual(loaded["home_zip"], "98029")
+            self.assertIn("Casey Park", updated[0]["body"])
+            self.assertIn("555-0142", updated[0]["body"])
+
+            server, _ = _create_review_server(profile_dir, drafts_dir)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                req1 = urllib.request.Request(
+                    f"{base}/api/contact/update",
+                    data=json.dumps({"first_name": "Sam", "last_name": "Kim", "email": "sam@example.com", "phone": ""}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1, timeout=5) as resp1:
+                    payload1 = json.loads(resp1.read().decode("utf-8"))
+                self.assertEqual(payload1["contact"]["first_name"], "Sam")
+                self.assertIn("Sam Kim", payload1["drafts"][0]["body"])
+
+                sample_form = '<html><body><form><input name="Email"><textarea name="Comments"></textarea></form></body></html>'
+                with patch("scripts.form_helper._fetch_html_cached", return_value=sample_form):
+                    req2 = urllib.request.Request(
+                        f"{base}/api/form/inspect",
+                        data=json.dumps({"index": 0}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=5) as resp2:
+                        payload2 = json.loads(resp2.read().decode("utf-8"))
+                self.assertEqual(payload2["form_preview"]["status"], "form_detected")
+                roles = {f["role"]: f["value"] for f in payload2["form_preview"]["fields"]}
+                self.assertEqual(roles["email"], "sam@example.com")
+                self.assertIn("Sam Kim", roles["message"])
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

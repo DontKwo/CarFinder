@@ -446,6 +446,58 @@ button:disabled {
   user-select: text;
 }
 
+.contact-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(var(--grid-col-min), 1fr));
+  gap: var(--sp-3);
+  align-items: end;
+}
+
+.form-preview-card {
+  background-color: var(--ui-surface);
+  border: var(--ui-border-w) solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.form-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+
+.form-preview-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.form-preview-grid {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  gap: var(--sp-2) var(--sp-4);
+  align-items: baseline;
+}
+
+.form-field-key {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ui-muted);
+}
+
+.form-field-val {
+  font-size: var(--text-sm);
+  color: var(--ui-text);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .ai-note-section {
   border-top: var(--ui-border-w) solid var(--ui-border);
   padding-top: var(--sp-3);
@@ -604,7 +656,9 @@ button:disabled {
     max-height: none;
   }
 
-  .setup-form {
+  .setup-form,
+  .contact-form,
+  .form-preview-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 

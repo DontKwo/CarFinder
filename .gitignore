@@ -6,6 +6,7 @@ data/**/.mail_account.json
 data/**/sent_log*.toml
 data/**/sent_log*.json
 **/.ui_session.json
+**/.ui_contact.local.json
 research/personal/
 research/*personal*
 research/*.local.*
