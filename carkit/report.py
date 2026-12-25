@@ -29,6 +29,9 @@ def _diff_summary(prev_path: Path, current: dict[str, Any]) -> list[str]:
 def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_dir: Path, top_n: int = 5) -> int:
     """Create itemized OTD quote-request email drafts for top-ranked listings."""
     drafts_dir.mkdir(parents=True, exist_ok=True)
+    for old_file in drafts_dir.glob("[0-9][0-9]_*"):
+        if old_file.suffix in (".json", ".txt", ".eml"):
+            old_file.unlink()
     buyer = inp["preferences"].get("buyer", {})
     home_city = buyer.get("home_city", "my city")
     home_state = buyer.get("home_state", "WA")
