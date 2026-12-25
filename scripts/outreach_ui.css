@@ -595,6 +595,69 @@ button:disabled {
   flex: 1 1 12rem;
 }
 
+.contact-prefs-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+
+.check-option {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--ctl-min);
+  padding: var(--sp-1) var(--sp-3);
+  border: var(--ui-border-w) solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  background-color: var(--ui-bg);
+  color: var(--ui-text);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  user-select: text;
+}
+
+.check-option input[type="checkbox"],
+.mapping-phone-row input[type="checkbox"] {
+  width: var(--ctl-icon);
+  height: var(--ctl-icon);
+  flex: 0 0 auto;
+  cursor: pointer;
+  accent-color: var(--ui-accent);
+}
+
+.queue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  padding: var(--sp-3) var(--sp-4);
+  border: var(--ui-border-w) solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  background-color: var(--ui-info-bg);
+  color: var(--ui-info);
+}
+
+.queue-bar[data-stalled="true"] {
+  background-color: var(--ui-warn-bg);
+  color: var(--ui-warn);
+  border-color: var(--ui-warn);
+}
+
+.queue-bar-text {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  flex: 1 1 var(--grid-col-min);
+  user-select: text;
+}
+
+.queue-bar-actions {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
 .ai-note-section {
   border-top: var(--ui-border-w) solid var(--ui-border);
   padding-top: var(--sp-3);

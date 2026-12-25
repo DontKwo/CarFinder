@@ -556,6 +556,187 @@ class ScriptTests(unittest.TestCase):
         self.assertFalse(post_cap_ok)
         self.assertEqual(errs_ok, [])
 
+        # Frozen page / consecutive TimeoutError detection must abort cleanly without looping forever.
+        fake_cdp_frozen = MagicMock()
+        fake_cdp_frozen.dialog_messages = []
+        fake_cdp_frozen.eval.side_effect = TimeoutError("timed out")
+        frozen_ok, frozen_cap, frozen_errs = _verify_submission_after_click(
+            fake_cdp_frozen, "https://dealer.example.com/contact", "1"
+        )
+        self.assertFalse(frozen_ok)
+        self.assertFalse(frozen_cap)
+        self.assertEqual(fake_cdp_frozen.eval.call_count, 2)
+        self.assertTrue(any("stopped responding" in msg for msg in frozen_errs))
+
+        # Captured native JS alert() message should surface cleanly instead of hanging.
+        fake_cdp_alert = MagicMock()
+        fake_cdp_alert.dialog_messages = ["An error occurred sending the message."]
+        fake_cdp_alert.eval.return_value = {"loading": False, "confirmed": False, "errMsgs": []}
+        alert_ok, _, alert_errs = _verify_submission_after_click(
+            fake_cdp_alert, "https://dealer.example.com/contact", "1"
+        )
+        self.assertFalse(alert_ok)
+        self.assertEqual(alert_errs, ["An error occurred sending the message."])
+
+    def test_phone_privacy_prefs_and_server_background_queue_lifecycle(self) -> None:
+        draft = {
+            "listing_id": "d_pref",
+            "dealer_name": "Privacy Auto",
+            "vins": ["222BBB222BBB22222"],
+            "buyer_name": "Pat Taylor",
+            "buyer_zip": "98029",
+            "body": "Requesting written OTD quote.",
+        }
+        contact_req_only = {
+            "first_name": "Pat",
+            "last_name": "Taylor",
+            "email": "pat@example.com",
+            "phone": "555-0199",
+            "home_zip": "98029",
+            "phone_only_if_required": True,
+        }
+        opt_phone_html = """<!doctype html><html><body><form>
+          <input type="text" name="FirstName" required>
+          <input type="email" name="Email" required>
+          <input type="tel" name="Phone" placeholder="Phone (optional)">
+          <textarea name="Comments"></textarea>
+        </form></body></html>"""
+        parsed_opt = parse_html_form_fields(opt_phone_html, "https://dealer.example.com/opt", draft, contact_req_only)
+        rows_opt = {row["role"]: row for row in parsed_opt["fields"]}
+        self.assertEqual(rows_opt["phone"]["char_count"], 0)
+        self.assertIn("left blank", rows_opt["phone"]["value"])
+        self.assertFalse(rows_opt["phone"]["missing_required"])
+
+        req_phone_html = opt_phone_html.replace('name="Phone"', 'name="Phone" required')
+        parsed_req = parse_html_form_fields(req_phone_html, "https://dealer.example.com/req", draft, contact_req_only)
+        rows_req = {row["role"]: row for row in parsed_req["fields"]}
+        self.assertEqual(rows_req["phone"]["value"], "555-0199")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            profile_dir = root / "profile"
+            drafts_dir = root / "drafts"
+            profile_dir.mkdir(parents=True)
+            drafts_dir.mkdir(parents=True)
+            (profile_dir / "preferences.toml").write_text(
+                '[buyer]\nbuyer_name = "Pat Taylor"\nhome_zip = "98029"\ninclude_phone = false\n',
+                encoding="utf-8",
+            )
+            save_draft(
+                drafts_dir / "01_dealer.json",
+                {
+                    "listing_id": "d_q1",
+                    "dealer_name": "Dealer One",
+                    "dealer_contact_url": "https://dealer1.example.com/contact",
+                    "to_email": "",
+                    "subject": "OTD Request",
+                    "body": "Please send OTD.\n\nBest,\nPat Taylor\n555-0199\n",
+                    "buyer_name": "Pat Taylor",
+                    "buyer_zip": "98029",
+                    "approved": False,
+                    "status": "draft",
+                },
+            )
+            save_draft(
+                drafts_dir / "02_dealer.json",
+                {
+                    "listing_id": "d_q2",
+                    "dealer_name": "Dealer Two",
+                    "dealer_contact_url": "https://dealer2.example.com/contact",
+                    "to_email": "",
+                    "subject": "OTD Request",
+                    "body": "Please send OTD.\n\nBest,\nPat Taylor\n555-0199\n",
+                    "buyer_name": "Pat Taylor",
+                    "buyer_zip": "98029",
+                    "approved": False,
+                    "status": "draft",
+                },
+            )
+
+            server, srv_state = _create_review_server(profile_dir, drafts_dir)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            gate = threading.Event()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                # Toggling omit_phone_in_text strips phone from unsent signoff while preserving stored phone.
+                req_contact = urllib.request.Request(
+                    f"{base}/api/contact/update",
+                    data=json.dumps(
+                        {
+                            "first_name": "Pat",
+                            "last_name": "Taylor",
+                            "email": "pat@example.com",
+                            "phone": "555-0199",
+                            "omit_phone_in_text": True,
+                            "phone_only_if_required": True,
+                        }
+                    ).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_contact, timeout=5) as resp_c:
+                    c_payload = json.loads(resp_c.read().decode("utf-8"))
+                self.assertEqual(c_payload["contact"]["phone"], "555-0199")
+                self.assertTrue(c_payload["contact"]["omit_phone_in_text"])
+                self.assertNotIn("555-0199", c_payload["drafts"][0]["body"])
+
+                def _slow_submit(url: str, *args: object, **kwargs: object) -> dict[str, object]:
+                    gate.wait(timeout=3.0)
+                    return {"ok": True, "submitted": True, "has_captcha": False, "timed_out": False, "cancelled": False, "message": f"Sent {url}"}
+
+                with patch("scripts.mail_manager.fill_contact_form_in_browser", side_effect=_slow_submit):
+                    for idx in (0, 1):
+                        req_q = urllib.request.Request(
+                            f"{base}/api/form/queue",
+                            data=json.dumps({"index": idx}).encode(),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        urllib.request.urlopen(req_q, timeout=5).read()
+
+                    req_fin = urllib.request.Request(
+                        f"{base}/api/finish",
+                        data=json.dumps({"action": "done", "background": "continue"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_fin, timeout=5) as resp_f:
+                        fin_data = json.loads(resp_f.read().decode("utf-8"))
+                    self.assertTrue(fin_data["closing_window"])
+                    self.assertFalse(srv_state["done_event"].is_set())
+
+                    gate.set()
+                    self.assertTrue(srv_state["done_event"].wait(timeout=4.0))
+
+                with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp_s:
+                    final_state = json.loads(resp_s.read().decode("utf-8"))
+                self.assertEqual([d["status"] for d in final_state["drafts"]], ["sent", "sent"])
+
+                # Cancel-skip endpoint resets queued items and marks skipped cleanly.
+                req_upd = urllib.request.Request(
+                    f"{base}/api/draft/update",
+                    data=json.dumps({"index": 0, "status": "draft", "approved": False}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req_upd, timeout=5).read()
+                req_can = urllib.request.Request(
+                    f"{base}/api/form/queue/cancel",
+                    data=json.dumps({"listing_id": "d_q1", "mark_skipped": True}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_can, timeout=5) as resp_can:
+                    can_data = json.loads(resp_can.read().decode("utf-8"))
+                self.assertTrue(can_data["ok"])
+            finally:
+                gate.set()
+                srv_state["queue_state"]["stop_worker"].set()
+                srv_state["queue_state"]["wakeup"].set()
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -262,7 +264,22 @@ def _fit_role_value(
     return raw_value[:max_length], True
 
 
-def _raw_value_for_role(role: str, draft: dict[str, Any], contact: dict[str, str]) -> str:
+def _effective_phone_for_field(contact: dict[str, Any], is_required: bool) -> str:
+    """Return phone only when provided and permitted by optional-phone preference."""
+    raw_phone = str(contact.get("phone", "")).strip()
+    if not raw_phone:
+        return ""
+    if bool(contact.get("phone_only_if_required", False)) and not is_required:
+        return ""
+    return raw_phone
+
+
+def _raw_value_for_role(
+    role: str,
+    draft: dict[str, Any],
+    contact: dict[str, Any],
+    is_required: bool = False,
+) -> str:
     first = str(contact.get("first_name", "")).strip()
     last = str(contact.get("last_name", "")).strip()
     full_name = f"{first} {last}".strip()
@@ -271,7 +288,7 @@ def _raw_value_for_role(role: str, draft: dict[str, Any], contact: dict[str, str
         "last_name": last,
         "full_name": full_name,
         "email": str(contact.get("email", "")).strip(),
-        "phone": str(contact.get("phone", "")).strip(),
+        "phone": _effective_phone_for_field(contact, is_required),
         "zip": str(contact.get("home_zip", "")).strip(),
         "vin": str(draft.get("vin", "")).strip(),
         "stock_number": str(draft.get("stock_number", "")).strip(),
@@ -285,10 +302,17 @@ def _raw_value_for_role(role: str, draft: dict[str, Any], contact: dict[str, str
     return mapping.get(role, "")
 
 
-def _value_for_role(role: str, draft: dict[str, Any], contact: dict[str, str]) -> str:
-    raw = _raw_value_for_role(role, draft, contact)
+def _value_for_role(
+    role: str,
+    draft: dict[str, Any],
+    contact: dict[str, Any],
+    is_required: bool = False,
+) -> str:
+    raw = _raw_value_for_role(role, draft, contact, is_required=is_required)
     if raw:
         return raw
+    if role == "phone" and str(contact.get("phone", "")).strip() and bool(contact.get("phone_only_if_required", False)) and not is_required:
+        return "(Optional - left blank per your setting)"
     placeholders = {
         "first_name": "[Add First Name above]",
         "last_name": "[Add Last Name above]",
@@ -392,14 +416,14 @@ def parse_html_form_fields(html_text: str, page_url: str, draft: dict[str, Any],
         ]
         preview_rows = []
         for role, label, req in standard_roles:
-            raw_val = _raw_value_for_role(role, draft, contact)
+            raw_val = _raw_value_for_role(role, draft, contact, is_required=req)
             preview_rows.append(
                 {
                     "role": role,
                     "label": label,
                     "box_name": label,
                     "name": role,
-                    "value": _value_for_role(role, draft, contact),
+                    "value": _value_for_role(role, draft, contact, is_required=req),
                     "raw_char_count": len(raw_val),
                     "char_count": len(raw_val),
                     "max_length": 0,
@@ -464,16 +488,16 @@ def _build_role_rows_from_raw(
             continue
         seen_roles.add(role)
         max_len = int(field.get("max_length") or 0)
-        raw_val = _raw_value_for_role(role, draft, contact)
-        fitted_val, adjusted = _fit_role_value(role, raw_val, max_len, draft, contact)
         is_req = bool(field.get("required") or "*" in friendly or "*" in str(field.get("placeholder", "")))
+        raw_val = _raw_value_for_role(role, draft, contact, is_required=is_req)
+        fitted_val, adjusted = _fit_role_value(role, raw_val, max_len, draft, contact)
         missing_req = bool(is_req and role in ("first_name", "last_name", "full_name", "email", "phone", "zip", "message") and not raw_val)
         if missing_req:
             display_val = f"[Required by dealer: add {friendly.replace('*', '').strip()} above]"
         elif fitted_val:
             display_val = fitted_val
         else:
-            display_val = _value_for_role(role, draft, contact)
+            display_val = _value_for_role(role, draft, contact, is_required=is_req)
         preview_rows.append(
             {
                 "role": role,
@@ -496,7 +520,7 @@ def _build_role_rows_from_raw(
 class _CdpConnection:
     """Minimal raw RFC 6455 WebSocket client for Chromium DevTools Protocol."""
 
-    def __init__(self, ws_url: str) -> None:
+    def __init__(self, ws_url: str, timeout_s: float = 5.0) -> None:
         parsed = urllib.parse.urlparse(ws_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 80
@@ -510,7 +534,7 @@ class _CdpConnection:
             f"Sec-WebSocket-Key: {ws_key}\r\n"
             "Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
-        self.sock = socket.create_connection((host, port), timeout=10)
+        self.sock = socket.create_connection((host, port), timeout=timeout_s)
         self.sock.sendall(req)
         resp_buf = b""
         while b"\r\n\r\n" not in resp_buf:
@@ -524,6 +548,7 @@ class _CdpConnection:
         if accept_expected not in resp_buf.decode("latin1", "ignore"):
             raise RuntimeError("Browser WebSocket upgrade was rejected.")
         self._seq = 0
+        self.dialog_messages: list[str] = []
 
     def close(self) -> None:
         self.sock.close()
@@ -537,12 +562,9 @@ class _CdpConnection:
             out.extend(part)
         return bytes(out)
 
-    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        self._seq += 1
-        call_id = self._seq
-        payload = json.dumps({"id": call_id, "method": method, "params": params or {}}).encode("utf-8")
+    def _send_ws_frame(self, opcode: int, payload: bytes) -> None:
         mask = os.urandom(4)
-        header = bytearray([0x81])
+        header = bytearray([0x80 | (opcode & 0x0F)])
         length = len(payload)
         if length < 126:
             header.append(0x80 | length)
@@ -555,8 +577,28 @@ class _CdpConnection:
         header.extend(mask)
         masked = bytes(byte ^ mask[idx % 4] for idx, byte in enumerate(payload))
         self.sock.sendall(bytes(header) + masked)
+
+    def _send_command_async(self, method: str, params: dict[str, Any] | None = None) -> int:
+        self._seq += 1
+        call_id = self._seq
+        payload = json.dumps({"id": call_id, "method": method, "params": params or {}}).encode("utf-8")
+        self._send_ws_frame(0x1, payload)
+        return call_id
+
+    def _handle_async_event(self, msg: dict[str, Any]) -> None:
+        if msg.get("method") == "Page.javascriptDialogOpening":
+            params = msg.get("params") or {}
+            dialog_text = str(params.get("message", "")).strip()
+            if dialog_text and dialog_text not in self.dialog_messages:
+                self.dialog_messages.append(dialog_text)
+            # Dismiss alert/confirm/beforeunload immediately so Chrome's renderer never stalls dead.
+            self._send_command_async("Page.handleJavaScriptDialog", {"accept": True})
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        call_id = self._send_command_async(method, params)
         while True:
             b1, b2 = self._recv_exact(2)
+            opcode = b1 & 0x0F
             plen = b2 & 0x7F
             if plen == 126:
                 plen = int.from_bytes(self._recv_exact(2), "big")
@@ -567,9 +609,17 @@ class _CdpConnection:
                 frame = bytes(byte ^ rmask[idx % 4] for idx, byte in enumerate(self._recv_exact(plen)))
             else:
                 frame = self._recv_exact(plen)
-            if (b1 & 0x0F) == 0x8:
+            if opcode == 0x8:
                 raise RuntimeError("Browser closed debugging socket.")
+            if opcode == 0x9:
+                self._send_ws_frame(0xA, frame)
+                continue
+            if opcode == 0xA:
+                continue
             msg = json.loads(frame.decode("utf-8"))
+            if "method" in msg and "id" not in msg:
+                self._handle_async_event(msg)
+                continue
             if msg.get("id") == call_id:
                 return msg.get("result")
 
@@ -709,9 +759,15 @@ def find_chromium_executable() -> str | None:
     return shutil.which("msedge") or shutil.which("google-chrome") or shutil.which("chromium")
 
 
-def _wait_for_cdp_ws_url(port: int, attempts: int = 25) -> str:
+def _wait_for_cdp_ws_url(
+    port: int,
+    attempts: int = 25,
+    cancel_event: threading.Event | None = None,
+) -> str:
     """Poll Chrome's local debugging JSON endpoint until a page WebSocket URL is available."""
     for _ in range(attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
             conn.request("GET", "/json")
@@ -1031,7 +1087,8 @@ _AUTOFILL_BODY_JS = """
     } else if (autoTokens.has("postal-code") || /zip|postal/.test(hay)) {
       val = cfg.zip; role = "ZIP Code"; roleKey = "zip";
     } else if (autoTokens.has("tel") || autoTokens.has("tel-national") || ftype === "tel" || /phone|mobile|cell/.test(hay)) {
-      val = cfg.phone; role = "Phone"; roleKey = "phone";
+      val = (cfg.phone_only_if_required && !isReq) ? "" : cfg.phone;
+      role = "Phone"; roleKey = "phone";
     } else if ((autoTokens.has("name") || /full name|your name|contact name|customer name|\\bname\\b/.test(hay)) && !hay.includes("user") && !hasSplitName) {
       val = cfg.full_name; role = "Full Name"; roleKey = "full_name";
     } else if (hay.includes("vin")) {
@@ -1084,6 +1141,7 @@ def _build_browser_autofill_script(
         "full_name": f"{str(contact.get('first_name', '')).strip()} {str(contact.get('last_name', '')).strip()}".strip(),
         "email": str(contact.get("email", "")).strip(),
         "phone": str(contact.get("phone", "")).strip(),
+        "phone_only_if_required": bool(contact.get("phone_only_if_required", False)),
         "zip": str(contact.get("home_zip", "")).strip(),
         "vin": str(draft.get("vin", "")).strip(),
         "stock_number": str(draft.get("stock_number", "")).strip(),
@@ -1231,12 +1289,35 @@ def _verify_submission_after_click(
     cdp: _CdpConnection,
     pre_url: str,
     validation_script: str,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bool, bool, list[str]]:
-    """Poll briefly after clicking Submit to verify real confirmation instead of assuming click succeeded."""
+    """Poll briefly after clicking Submit with bounded deadline and frozen-tab/dialog protection."""
     confirm_script = _build_post_submit_confirm_script(pre_url)
+    stop_at = deadline if deadline is not None else (time.monotonic() + 12.0)
+    consecutive_errors = 0
     for _ in range(25):
-        time.sleep(0.4)
-        status = cdp.eval(confirm_script)
+        if cancel_event is not None and cancel_event.is_set():
+            return False, False, ["Submission cancelled before dealer confirmation."]
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.4, remaining))
+        try:
+            status = cdp.eval(confirm_script)
+            consecutive_errors = 0
+        except (OSError, RuntimeError, ValueError):
+            consecutive_errors += 1
+            dialog_msgs = list(getattr(cdp, "dialog_messages", []))
+            if dialog_msgs:
+                return False, False, dialog_msgs
+            if consecutive_errors >= 2:
+                return False, False, ["Dealer page stopped responding while confirming submission."]
+            continue
+
+        dialog_msgs = list(getattr(cdp, "dialog_messages", []))
+        if dialog_msgs:
+            return False, False, dialog_msgs
         if not isinstance(status, dict) or status.get("loading"):
             continue
         if status.get("captchaChallenge"):
@@ -1245,9 +1326,16 @@ def _verify_submission_after_click(
             return False, False, list(status["errMsgs"])
         if status.get("confirmed"):
             return True, False, []
-    post_validation = cdp.eval(validation_script)
-    if isinstance(post_validation, dict) and post_validation.get("errors"):
-        return False, False, list(post_validation["errors"])
+
+    dialog_msgs = list(getattr(cdp, "dialog_messages", []))
+    if dialog_msgs:
+        return False, False, dialog_msgs
+    try:
+        post_validation = cdp.eval(validation_script)
+        if isinstance(post_validation, dict) and post_validation.get("errors"):
+            return False, False, list(post_validation["errors"])
+    except (OSError, RuntimeError, ValueError):
+        return False, False, ["Dealer page became unresponsive after clicking Submit."]
     return False, False, []
 
 
@@ -1257,9 +1345,11 @@ def _run_cdp_autofill_loop(
     contact: dict[str, str],
     submit: bool,
     consent_acknowledged: bool = False,
-) -> tuple[dict[str, Any] | None, list[str], bool, bool]:
-    """Wait for form inputs to mount via CDP, pre-fill them, validate limits, and verify submission if requested."""
-    cdp = _CdpConnection(ws_url)
+    cancel_event: threading.Event | None = None,
+    max_duration_s: float = 40.0,
+) -> tuple[dict[str, Any] | None, list[str], bool, bool, bool, bool]:
+    """Wait for form inputs to mount via CDP, pre-fill once, validate limits, and verify submission."""
+    cdp = _CdpConnection(ws_url, timeout_s=4.5)
     _deny_browser_permissions(cdp)
     script = _build_browser_autofill_script(draft, contact, consent_acknowledged=consent_acknowledged)
     _, presets = _build_compact_presets(draft, contact)
@@ -1268,22 +1358,55 @@ def _run_cdp_autofill_loop(
     validation_errors: list[str] = []
     submitted = False
     post_captcha = False
+    timed_out = False
+    cancelled = False
+    deadline = time.monotonic() + max_duration_s
     try:
-        cdp.call("Page.bringToFront")
+        try:
+            cdp.call("Page.enable")
+            cdp.call("Page.bringToFront")
+        except (OSError, RuntimeError, ValueError):
+            result = None
+
+        # Phase A: Poll until form controls appear, cancelled, or fill deadline reached.
         for step in range(25):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
             try:
                 if step in (4, 9, 14, 19):
                     _reveal_dealer_form_modals(cdp)
                 probe = cdp.eval(script)
                 if isinstance(probe, dict) and probe.get("filled"):
                     result = probe
-                    time.sleep(0.35)
-                    validation_result = cdp.eval(validation_script)
-                    if isinstance(validation_result, dict):
-                        validation_errors = list(validation_result.get("errors", []))
-                    missing_now = list(result.get("missingRequired", []))
-                    captcha_now = bool(result.get("hasCaptcha", False))
-                    if submit and not captcha_now and not missing_now and not validation_errors:
+                    break
+            except (OSError, RuntimeError, ValueError):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+            time.sleep(0.35)
+
+        if not result and not cancelled and not timed_out and time.monotonic() >= deadline:
+            timed_out = True
+
+        # Phase B: Validate once and perform a single bounded submit attempt without re-looping on timeouts.
+        if result and result.get("filled") and not cancelled and not timed_out:
+            try:
+                time.sleep(0.35)
+                validation_result = cdp.eval(validation_script)
+                if isinstance(validation_result, dict):
+                    validation_errors = list(validation_result.get("errors", []))
+                missing_now = list(result.get("missingRequired", []))
+                captcha_now = bool(result.get("hasCaptcha", False))
+                if submit and not captcha_now and not missing_now and not validation_errors:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                    elif time.monotonic() >= deadline:
+                        timed_out = True
+                    else:
                         if cdp.eval(_dismiss_cookie_banners_script()):
                             time.sleep(0.35)
                         submit_coords = cdp.eval(_build_submit_button_coords_script())
@@ -1291,24 +1414,42 @@ def _run_cdp_autofill_loop(
                             pre_url = str(cdp.eval("location.href") or "")
                             if submit_coords.get("uncovered") and submit_coords.get("x") and submit_coords.get("y"):
                                 cdp.click_point(int(submit_coords["x"]), int(submit_coords["y"]))
+                            verify_deadline = min(deadline, time.monotonic() + 14.0)
                             submitted, post_captcha, post_errs = _verify_submission_after_click(
-                                cdp, pre_url, validation_script
+                                cdp,
+                                pre_url,
+                                validation_script,
+                                deadline=verify_deadline,
+                                cancel_event=cancel_event,
                             )
+                            if cancel_event is not None and cancel_event.is_set():
+                                cancelled = True
                             if post_errs:
                                 validation_errors = post_errs
-                    break
+                                if any("stopped responding" in e.lower() or "unresponsive" in e.lower() for e in post_errs):
+                                    timed_out = True
+                            elif not submitted and not post_captcha and time.monotonic() >= deadline:
+                                timed_out = True
             except (OSError, RuntimeError, ValueError):
-                result = None
-            time.sleep(0.35)
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                else:
+                    timed_out = True
+                    dialog_msgs = list(getattr(cdp, "dialog_messages", []))
+                    if dialog_msgs:
+                        validation_errors = dialog_msgs
+                    elif not validation_errors:
+                        validation_errors = ["Dealer page stopped responding during submission."]
     finally:
         cdp.close()
-    return result, validation_errors, submitted, post_captcha
+    return result, validation_errors, submitted, post_captcha, timed_out, cancelled
 
 
 def _resolve_browser_session(
     target_url: str,
     browser_exe: str,
     headless: bool,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, subprocess.Popen[bytes] | None, Path | None]:
     """Attach to an open CarFinder browser session (non-headless) or spawn an isolated headless Chrome session."""
     debug_port = _reserve_free_port()
@@ -1334,7 +1475,9 @@ def _resolve_browser_session(
             stderr=subprocess.DEVNULL,
             **kwargs,
         )
-        ws_url = _wait_for_cdp_ws_url(debug_port, attempts=30)
+        ws_url = _wait_for_cdp_ws_url(debug_port, attempts=30, cancel_event=cancel_event)
+        if not ws_url and cancel_event is not None and cancel_event.is_set():
+            proc.kill()
         return ws_url, proc, temp_prof
 
     prof_dir = Path(tempfile.gettempdir()) / "carfinder_form_browser"
@@ -1358,10 +1501,15 @@ def _resolve_browser_session(
         [*base_flags, f"--remote-debugging-port={debug_port}", f"--user-data-dir={prof_dir}", "--new-window", target_url],
         **kwargs,
     )
-    return _wait_for_cdp_ws_url(debug_port, attempts=30), None, None
+    return _wait_for_cdp_ws_url(debug_port, attempts=30, cancel_event=cancel_event), None, None
 
 
-def _empty_fill_response(target_url: str, message: str) -> dict[str, Any]:
+def _empty_fill_response(
+    target_url: str,
+    message: str,
+    timed_out: bool = False,
+    cancelled: bool = False,
+) -> dict[str, Any]:
     return {
         "ok": True,
         "form_url": target_url,
@@ -1370,8 +1518,33 @@ def _empty_fill_response(target_url: str, message: str) -> dict[str, Any]:
         "validation_errors": [],
         "has_captcha": False,
         "submitted": False,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
         "message": message,
     }
+
+
+def _start_process_watchdog(
+    proc: subprocess.Popen[bytes] | None,
+    done_flag: threading.Event,
+    cancel_event: threading.Event | None,
+    hard_limit_s: float,
+) -> threading.Thread | None:
+    """Kill an unresponsive headless Chrome process on cancellation or hard timeout."""
+    if proc is None:
+        return None
+    stop_at = time.monotonic() + hard_limit_s
+
+    def _watch() -> None:
+        while not done_flag.wait(timeout=0.25):
+            if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() >= stop_at:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                return
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    return watcher
 
 
 def fill_contact_form_in_browser(
@@ -1381,36 +1554,57 @@ def fill_contact_form_in_browser(
     browser_exe: str | None,
     submit: bool = False,
     consent_acknowledged: bool = False,
+    cancel_event: threading.Event | None = None,
+    max_duration_s: float = 42.0,
 ) -> dict[str, Any]:
     """Open Chrome (headless when submitting, windowed for manual review) and auto-fill dealer contact fields."""
     if not target_url.startswith("https://"):
         raise ValueError("Only https dealer contact pages can be opened.")
+    if cancel_event is not None and cancel_event.is_set():
+        return _empty_fill_response(target_url, "Submission cancelled before opening browser.", cancelled=True)
     if not browser_exe:
         webbrowser.open(target_url)
         return _empty_fill_response(target_url, "Opened contact page in your default browser.")
 
-    ws_url, headless_proc, temp_prof = _resolve_browser_session(target_url, browser_exe, headless=submit)
+    ws_url, headless_proc, temp_prof = _resolve_browser_session(
+        target_url,
+        browser_exe,
+        headless=submit,
+        cancel_event=cancel_event,
+    )
+    watchdog_done = threading.Event()
+    _start_process_watchdog(headless_proc, watchdog_done, cancel_event, max_duration_s + 2.0)
+    timed_out = False
+    cancelled = False
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return _empty_fill_response(target_url, "Submission cancelled before connecting.", cancelled=True)
         if not ws_url:
             return _empty_fill_response(target_url, "Could not connect to browser page; try Fill Only (Review in Browser).")
 
-        result, validation_errors, submitted, post_captcha = _run_cdp_autofill_loop(
+        result, validation_errors, submitted, post_captcha, timed_out, cancelled = _run_cdp_autofill_loop(
             ws_url,
             draft,
             contact,
             submit=submit,
             consent_acknowledged=consent_acknowledged,
+            cancel_event=cancel_event,
+            max_duration_s=max_duration_s,
         )
     finally:
+        watchdog_done.set()
         if headless_proc is not None:
-            headless_proc.kill()
+            with contextlib.suppress(OSError):
+                headless_proc.kill()
         if temp_prof is not None:
             shutil.rmtree(temp_prof, ignore_errors=True)
 
     filled_fields = result.get("filled", []) if result else []
     missing_req = result.get("missingRequired", []) if result else []
     has_captcha = bool((result.get("hasCaptcha", False) if result else False) or post_captcha)
-    if submitted:
+    if cancelled:
+        msg = f"Cancelled background submission for {draft.get('dealer_name', 'dealer')}."
+    elif submitted:
         msg = f"Confirmed submitted: filled {len(filled_fields)} boxes on {draft.get('dealer_name', 'dealer')} and received page confirmation."
     elif submit:
         if post_captcha or has_captcha:
@@ -1419,6 +1613,8 @@ def fill_contact_form_in_browser(
             msg = f"Not submitted: missing required field(s) on this dealer form: {', '.join(missing_req)}."
         elif validation_errors:
             msg = f"Not submitted: dealer form reported: {'; '.join(validation_errors[:2])}."
+        elif timed_out:
+            msg = "Timed out waiting for dealer page response (detected possible freeze). Try Fill Only (Review in Browser) or Skip."
         elif filled_fields:
             msg = f"Filled {len(filled_fields)} boxes and clicked Submit, but the dealer page did not confirm acceptance. Try Fill Only (Review in Browser) to submit manually."
         else:
@@ -1443,5 +1639,7 @@ def fill_contact_form_in_browser(
         "validation_errors": validation_errors,
         "has_captcha": has_captcha,
         "submitted": submitted,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
         "message": msg,
     }

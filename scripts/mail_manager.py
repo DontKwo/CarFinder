@@ -76,8 +76,8 @@ def contact_config_path(profile_dir: Path) -> Path:
     return profile_dir / ".ui_contact.local.json"
 
 
-def load_contact_profile(profile_dir: Path) -> dict[str, str]:
-    """Load editable contact info (first/last name, email, phone, ZIP) from preferences and local overrides."""
+def load_contact_profile(profile_dir: Path) -> dict[str, Any]:
+    """Load editable contact details and phone-handling preferences."""
     buyer: dict[str, Any] = {}
     prefs_path = profile_dir / "preferences.toml"
     if prefs_path.exists():
@@ -86,12 +86,14 @@ def load_contact_profile(profile_dir: Path) -> dict[str, str]:
     full_name = str(buyer.get("buyer_name", "")).strip()
     parts = full_name.split(maxsplit=1)
     include_phone = bool(buyer.get("include_phone", True))
-    contact = {
+    contact: dict[str, Any] = {
         "first_name": parts[0] if parts else "",
         "last_name": parts[1] if len(parts) > 1 else "",
         "email": str(buyer.get("buyer_email", "")).strip(),
-        "phone": str(buyer.get("buyer_phone", "")).strip() if include_phone else "",
+        "phone": str(buyer.get("buyer_phone", "")).strip(),
         "home_zip": str(buyer.get("home_zip", "")).strip(),
+        "omit_phone_in_text": not include_phone,
+        "phone_only_if_required": not include_phone,
     }
     cfg_path = mail_config_path(profile_dir)
     if not contact["email"] and cfg_path.exists():
@@ -106,13 +108,16 @@ def load_contact_profile(profile_dir: Path) -> dict[str, str]:
             for key in ("first_name", "last_name", "email", "phone", "home_zip"):
                 if key in overrides:
                     contact[key] = str(overrides[key]).strip()
+            for bool_key in ("omit_phone_in_text", "phone_only_if_required"):
+                if bool_key in overrides:
+                    contact[bool_key] = bool(overrides[bool_key])
         except (OSError, ValueError):
             return contact
     return contact
 
 
 def _rewrite_draft_signoff(body: str, full_name: str, phone: str) -> str:
-    """Update the trailing signoff block (`Best,` or `Thank you,`) while preserving the message."""
+    """Update the trailing signoff block (`Best,` or `Thank you,`) while honoring omit-phone settings."""
     pattern = re.compile(r"(Best,|Thank you,)\s*\n[^\n]*(?:\n[^\n]+)?\s*$")
     match = pattern.search(body.rstrip() + "\n")
     greeting = match.group(1) if match else "Best,"
@@ -123,19 +128,23 @@ def _rewrite_draft_signoff(body: str, full_name: str, phone: str) -> str:
     return updated if count else body
 
 
-def save_contact_profile(profile_dir: Path, drafts_dir: Path, payload: dict[str, Any]) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    """Save contact details locally and refresh unsent draft signoffs."""
+def save_contact_profile(profile_dir: Path, drafts_dir: Path, payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Save contact details and phone-privacy toggles locally and refresh unsent draft signoffs."""
     current = load_contact_profile(profile_dir)
     for key in ("first_name", "last_name", "email", "phone"):
         if key in payload:
             current[key] = str(payload[key]).strip()
+    for bool_key in ("omit_phone_in_text", "phone_only_if_required"):
+        if bool_key in payload:
+            current[bool_key] = bool(payload[bool_key])
     contact_config_path(profile_dir).write_text(json.dumps(current, indent=2), encoding="utf-8")
 
     full_name = f"{current['first_name']} {current['last_name']}".strip()
+    signoff_phone = "" if current.get("omit_phone_in_text") else str(current.get("phone", "")).strip()
     updated_drafts: list[dict[str, Any]] = []
     for path, draft in load_drafts(drafts_dir):
         if draft.get("status") != "sent":
-            new_body = _rewrite_draft_signoff(draft.get("body", ""), full_name, current["phone"])
+            new_body = _rewrite_draft_signoff(draft.get("body", ""), full_name, signoff_phone)
             if new_body != draft.get("body"):
                 draft["body"] = new_body
                 save_draft(path, draft)
@@ -476,7 +485,86 @@ def _send_selected_drafts(profile_dir: Path, drafts_dir: Path, indices: list[int
     return newly_sent
 
 
+def _queue_snapshot(queue_state: dict[str, Any]) -> dict[str, Any]:
+    """Serialize current active/queued background form submissions safely."""
+    active = queue_state.get("active")
+    active_info = None
+    if isinstance(active, dict):
+        elapsed = round(max(0.0, time.monotonic() - float(active["started_at"])), 1)
+        active_info = {
+            "listing_id": active["listing_id"],
+            "rank": active.get("rank"),
+            "dealer_name": active["dealer_name"],
+            "index": active["index"],
+            "elapsed_seconds": elapsed,
+            "stalled": elapsed >= 25.0,
+        }
+    queued_list = [
+        {
+            "listing_id": item["listing_id"],
+            "rank": item.get("rank"),
+            "dealer_name": item["dealer_name"],
+            "index": item["index"],
+            "form_url": item["form_url"],
+        }
+        for item in queue_state.get("jobs", [])
+    ]
+    return {
+        "running": bool(active_info or queued_list),
+        "active": active_info,
+        "queued": queued_list,
+        "results": dict(queue_state.get("results", {})),
+    }
+
+
+def _cancel_queue_jobs(
+    queue_state: dict[str, Any],
+    drafts_dir: Path,
+    target_listing_id: str = "all",
+    mark_skipped: bool = False,
+) -> int:
+    """Cancel one or all active/queued submissions and optionally mark skipped on disk."""
+    cancelled_ids: list[str] = []
+    remaining: list[dict[str, Any]] = []
+    for job in queue_state["jobs"]:
+        if target_listing_id == "all" or job["listing_id"] == target_listing_id:
+            job["cancel_event"].set()
+            cancelled_ids.append(job["listing_id"])
+            queue_state["results"][job["listing_id"]] = {
+                "status": "cancelled",
+                "submitted": False,
+                "has_captcha": False,
+                "timed_out": False,
+                "cancelled": True,
+                "message": f"Cancelled queued submission for {job['dealer_name']}.",
+            }
+        else:
+            remaining.append(job)
+    queue_state["jobs"] = remaining
+
+    active = queue_state.get("active")
+    if isinstance(active, dict) and (target_listing_id == "all" or active["listing_id"] == target_listing_id):
+        active["cancel_event"].set()
+        if active["listing_id"] not in cancelled_ids:
+            cancelled_ids.append(active["listing_id"])
+
+    if mark_skipped and cancelled_ids:
+        for path, draft in load_drafts(drafts_dir):
+            if draft.get("listing_id") in cancelled_ids and draft.get("status") != "sent":
+                draft["status"] = "skipped"
+                draft["approved"] = False
+                save_draft(path, draft)
+    return len(cancelled_ids)
+
+
 def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[ThreadingHTTPServer, dict[str, Any]]:
+    queue_state: dict[str, Any] = {
+        "jobs": [],
+        "active": None,
+        "results": {},
+        "wakeup": threading.Event(),
+        "stop_worker": threading.Event(),
+    }
     state: dict[str, Any] = {
         "done_event": threading.Event(),
         "action": "done",
@@ -484,8 +572,87 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
         "active_streams": 0,
         "last_ping": time.monotonic(),
         "closing": False,
+        "continue_in_background": False,
+        "window_closed_only": False,
+        "queue_state": queue_state,
     }
     lock = threading.Lock()
+
+    def _run_queue_worker() -> None:
+        while not queue_state["stop_worker"].is_set():
+            with lock:
+                next_job = queue_state["jobs"].pop(0) if queue_state["jobs"] else None
+                if next_job is not None:
+                    if next_job["cancel_event"].is_set():
+                        next_job = None
+                    else:
+                        next_job["started_at"] = time.monotonic()
+                        queue_state["active"] = next_job
+            if next_job is None:
+                if state["continue_in_background"]:
+                    with lock:
+                        if not queue_state["active"] and not queue_state["jobs"]:
+                            state["done_event"].set()
+                queue_state["wakeup"].wait(timeout=0.4)
+                queue_state["wakeup"].clear()
+                continue
+
+            listing_id = next_job["listing_id"]
+            with lock:
+                drafts = load_drafts(drafts_dir)
+                contact = load_contact_profile(profile_dir)
+                match = next(((p, d) for p, d in drafts if d.get("listing_id") == listing_id), None)
+
+            if match is None:
+                res = {"ok": False, "submitted": False, "has_captcha": False, "timed_out": False, "cancelled": False, "message": "Draft not found."}
+            else:
+                _draft_path, draft = match
+                res = fill_contact_form_in_browser(
+                    next_job["form_url"],
+                    draft,
+                    contact,
+                    find_chromium_executable(),
+                    submit=True,
+                    consent_acknowledged=bool(next_job.get("consent_acknowledged", False)),
+                    cancel_event=next_job["cancel_event"],
+                    max_duration_s=42.0,
+                )
+                if res.get("submitted") and not next_job["cancel_event"].is_set():
+                    with lock:
+                        latest = load_drafts(drafts_dir)
+                        cur_match = next(((p, d) for p, d in latest if d.get("listing_id") == listing_id), None)
+                        if cur_match is not None:
+                            c_path, c_draft = cur_match
+                            c_draft["status"] = "sent"
+                            c_draft["approved"] = True
+                            save_draft(c_path, c_draft)
+
+            with lock:
+                queue_state["results"][listing_id] = {
+                    "status": (
+                        "cancelled"
+                        if res.get("cancelled")
+                        else "sent"
+                        if res.get("submitted")
+                        else "captcha"
+                        if res.get("has_captcha")
+                        else "timeout"
+                        if res.get("timed_out")
+                        else "failed"
+                    ),
+                    "submitted": bool(res.get("submitted")),
+                    "has_captcha": bool(res.get("has_captcha")),
+                    "timed_out": bool(res.get("timed_out")),
+                    "cancelled": bool(res.get("cancelled")),
+                    "message": str(res.get("message", "")),
+                    "finished_at": time.time(),
+                }
+                queue_state["active"] = None
+                if state["continue_in_background"] and not queue_state["jobs"]:
+                    state["done_event"].set()
+
+    worker = threading.Thread(target=_run_queue_worker, daemon=True)
+    worker.start()
 
     class ReviewHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -516,7 +683,10 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     drafts = [item[1] for item in load_drafts(drafts_dir)]
                     account = _safe_account_summary(profile_dir)
                     contact = load_contact_profile(profile_dir)
-                initial_json = json.dumps({"account": account, "contact": contact, "drafts": drafts}).replace("</", "<\\/")
+                    queue = _queue_snapshot(queue_state)
+                initial_json = json.dumps(
+                    {"account": account, "contact": contact, "drafts": drafts, "queue": queue}
+                ).replace("</", "<\\/")
                 html_bytes = _load_ui_asset("outreach_ui.html").decode("utf-8").replace(
                     '<script id="initial-state" type="application/json">{}</script>',
                     f'<script id="initial-state" type="application/json">{initial_json}</script>',
@@ -542,6 +712,8 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                 self.end_headers()
                 try:
                     while not state["done_event"].wait(timeout=1.0):
+                        if state["window_closed_only"]:
+                            break
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
                     self.wfile.write(b"event: close\ndata: 1\n\n")
@@ -556,7 +728,10 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
             if route == "/api/ping":
                 state["seen_client"] = True
                 state["last_ping"] = time.monotonic()
-                self._send_json(HTTPStatus.OK, {"ok": True, "closing": bool(state["closing"])})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "closing": bool(state["closing"] or state["window_closed_only"])},
+                )
                 return
             if route == "/api/state":
                 state["seen_client"] = True
@@ -565,7 +740,8 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     drafts = [item[1] for item in load_drafts(drafts_dir)]
                     account = _safe_account_summary(profile_dir)
                     contact = load_contact_profile(profile_dir)
-                self._send_json(HTTPStatus.OK, {"account": account, "contact": contact, "drafts": drafts})
+                    queue = _queue_snapshot(queue_state)
+                self._send_json(HTTPStatus.OK, {"account": account, "contact": contact, "drafts": drafts, "queue": queue})
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown route."})
 
@@ -614,7 +790,15 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                         if "approved" in body:
                             draft["approved"] = bool(body["approved"])
                         save_draft(path, draft)
-                    self._send_json(HTTPStatus.OK, {"draft": draft})
+                        if draft.get("status") == "skipped" and draft.get("listing_id"):
+                            _cancel_queue_jobs(
+                                queue_state,
+                                drafts_dir,
+                                target_listing_id=str(draft["listing_id"]),
+                                mark_skipped=False,
+                            )
+                        queue = _queue_snapshot(queue_state)
+                    self._send_json(HTTPStatus.OK, {"draft": draft, "queue": queue})
                     return
 
                 if route == "/api/contact/update":
@@ -639,6 +823,61 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                         contact = load_contact_profile(profile_dir)
                     batch = inspect_all_contact_forms(drafts, contact)
                     self._send_json(HTTPStatus.OK, batch)
+                    return
+
+                if route == "/api/form/queue":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        idx = int(body["index"])
+                        draft_path, draft = drafts[idx]
+                        listing_id = str(draft.get("listing_id", ""))
+                        if not listing_id:
+                            raise ValueError("Missing listing ID for form submission.")
+                        target_url = str(body.get("form_url") or resolve_form_url(draft)).strip()
+                        if not target_url.startswith("https://"):
+                            raise ValueError("Only https dealer contact pages can be queued.")
+                        already_active = isinstance(queue_state["active"], dict) and queue_state["active"]["listing_id"] == listing_id
+                        already_queued = any(item["listing_id"] == listing_id for item in queue_state["jobs"])
+                        if not already_active and not already_queued:
+                            draft["approved"] = True
+                            if draft.get("status") == "skipped":
+                                draft["status"] = "draft"
+                            save_draft(draft_path, draft)
+                            queue_state["results"].pop(listing_id, None)
+                            queue_state["jobs"].append(
+                                {
+                                    "listing_id": listing_id,
+                                    "index": idx,
+                                    "rank": draft.get("rank", idx + 1),
+                                    "dealer_name": str(draft.get("dealer_name") or listing_id),
+                                    "form_url": target_url,
+                                    "consent_acknowledged": bool(body.get("consent_acknowledged", False)),
+                                    "queued_at": time.monotonic(),
+                                    "cancel_event": threading.Event(),
+                                }
+                            )
+                            queue_state["wakeup"].set()
+                        refreshed = [item[1] for item in load_drafts(drafts_dir)]
+                        queue = _queue_snapshot(queue_state)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "queue": queue, "drafts": refreshed})
+                    return
+
+                if route == "/api/form/queue/cancel":
+                    target_lid = str(body.get("listing_id", "all")).strip() or "all"
+                    mark_skipped = bool(body.get("mark_skipped", False))
+                    with lock:
+                        cancelled_count = _cancel_queue_jobs(
+                            queue_state,
+                            drafts_dir,
+                            target_listing_id=target_lid,
+                            mark_skipped=mark_skipped,
+                        )
+                        refreshed = [item[1] for item in load_drafts(drafts_dir)]
+                        queue = _queue_snapshot(queue_state)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "cancelled": cancelled_count, "queue": queue, "drafts": refreshed},
+                    )
                     return
 
                 if route == "/api/form/fill":
@@ -733,10 +972,30 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     return
 
                 if route in ("/api/finish", "/api/shutdown"):
-                    state["action"] = str(body.get("action", "done"))
-                    state["closing"] = True
-                    state["done_event"].set()
-                    self._send_json(HTTPStatus.OK, {"ok": True, "message": "Session finished."})
+                    bg_mode = str(body.get("background", "")).strip()
+                    req_action = str(body.get("action", "done"))
+                    with lock:
+                        has_pending = bool(queue_state["active"] or queue_state["jobs"])
+                        if has_pending and bg_mode == "continue" and route == "/api/finish":
+                            state["continue_in_background"] = True
+                            state["window_closed_only"] = True
+                            state["action"] = "continued_in_background"
+                            pending_count = len(queue_state["jobs"]) + (1 if queue_state["active"] else 0)
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "ok": True,
+                                    "closing_window": True,
+                                    "message": f"Closing window cleanly while {pending_count} dealer form(s) finish submitting in the background.",
+                                },
+                            )
+                            return
+                        if has_pending:
+                            _cancel_queue_jobs(queue_state, drafts_dir, target_listing_id="all", mark_skipped=False)
+                        state["action"] = req_action
+                        state["closing"] = True
+                        state["done_event"].set()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "closing_window": True, "message": "Session finished."})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API action."})
@@ -773,6 +1032,8 @@ def _cmd_review(args: argparse.Namespace) -> int:
         sys.stdout.flush()
 
         while not state["done_event"].wait(timeout=0.5):
+            if state["continue_in_background"]:
+                continue
             if (
                 state["seen_client"]
                 and int(state["active_streams"]) <= 0
@@ -783,6 +1044,12 @@ def _cmd_review(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         state["action"] = "interrupted"
     finally:
+        queue_state = state.get("queue_state")
+        if isinstance(queue_state, dict):
+            if not state.get("continue_in_background"):
+                _cancel_queue_jobs(queue_state, args.drafts_dir, target_listing_id="all", mark_skipped=False)
+            queue_state["stop_worker"].set()
+            queue_state["wakeup"].set()
         state["closing"] = True
         server.shutdown()
         server.server_close()

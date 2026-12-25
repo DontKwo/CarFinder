@@ -3,14 +3,24 @@
 
   const state = {
     account: { connected: false, email: "", provider: "" },
-    contact: { first_name: "", last_name: "", email: "", phone: "", home_zip: "" },
+    contact: {
+      first_name: "",
+      last_name: "",
+      email: "",
+      phone: "",
+      home_zip: "",
+      omit_phone_in_text: false,
+      phone_only_if_required: false,
+    },
     drafts: [],
     formPreviews: {},
-    submitQueue: [],
-    queuedListingIds: {},
-    activeSubmitListingId: "",
-    queueRunning: false,
+    queue: { running: false, active: null, queued: [], results: {} },
+    pollTimer: null,
+    seenResultTimes: {},
     submitNotes: {},
+    closingConfirmed: false,
+    pendingCloseAction: "done",
+    pendingCloseButton: null,
     selectedIndex: 0,
     dirty: false,
     busy: false,
@@ -82,7 +92,9 @@
     const inputLastName = createNode("input", { id: "input-last-name", type: "text", placeholder: "Last name" });
     const inputContactEmail = createNode("input", { id: "input-contact-email", type: "email", placeholder: "Reply email for dealer forms" });
     const inputContactPhone = createNode("input", { id: "input-contact-phone", type: "tel", placeholder: "Needed only if dealer requires *Phone" });
-    const btnSaveContact = makeButton("btn-save-contact", "Save Contact Info", "Save your name, email, and phone for form fills and message signoffs", "ui-btn-primary", "frequent", "submit");
+    const inputOmitPhoneText = createNode("input", { id: "input-omit-phone-text", type: "checkbox" });
+    const inputPhoneOnlyRequired = createNode("input", { id: "input-phone-only-required", type: "checkbox" });
+    const btnSaveContact = makeButton("btn-save-contact", "Save Contact Info", "Save your name, email, phone, and privacy options", "ui-btn-primary", "frequent", "submit");
     const contactStatus = createNode("div", { class: "status-banner", id: "contact-status", role: "status", hidden: true });
 
     const contactForm = createNode("form", { class: "contact-form", id: "contact-form" }, [
@@ -91,6 +103,17 @@
       createNode("div", { class: "field-group" }, [createNode("label", { for: "input-contact-email", text: "Your Reply Email (For Forms)" }), inputContactEmail]),
       createNode("div", { class: "field-group" }, [createNode("label", { for: "input-contact-phone", text: "Phone Number (If Form Requires *Phone)" }), inputContactPhone]),
       createNode("div", {}, [btnSaveContact]),
+    ]);
+
+    const contactPrefsRow = createNode("div", { class: "contact-prefs-row" }, [
+      createNode("label", { class: "check-option", for: "input-omit-phone-text" }, [
+        inputOmitPhoneText,
+        createNode("span", { text: "Do not include phone number in message text" }),
+      ]),
+      createNode("label", { class: "check-option", for: "input-phone-only-required" }, [
+        inputPhoneOnlyRequired,
+        createNode("span", { text: "Only fill Phone form box if dealer requires it (*Phone)" }),
+      ]),
     ]);
 
     const contactWrap = createNode("section", { class: "ui-expand-morph", id: "contact-drawer-wrap", "data-open": "false" }, [
@@ -104,6 +127,7 @@
             btnHideContact,
           ]),
           contactForm,
+          contactPrefsRow,
           contactStatus,
         ]),
       ]),
@@ -156,7 +180,7 @@
 
     const setupGuideHint = createNode("p", {
       class: "hint-text",
-      text: "Note: Google hides App Passcodes until 2-Step Verification is turned on for that account (and some managed accounts block it). Turn on Step 1 first, or skip setup and click More options -> Open in Gmail Web below to send directly from your browser.",
+      text: "Note: Google hides App Passcodes until 2-Step Verification is turned on for that account (and some managed accounts block it). Turn on Step 1 first, or skip setup and open Open in Gmail Web under More options below to send directly from your browser.",
     });
 
     const setupWrap = createNode("section", { class: "ui-expand-morph", id: "setup-drawer-wrap", "data-open": "false" }, [
@@ -187,6 +211,12 @@
     ]);
 
     const globalStatus = createNode("div", { id: "global-status", class: "status-banner", role: "status", hidden: true });
+    const queueBarText = createNode("span", { class: "queue-bar-text", id: "queue-bar-text", text: "" });
+    const btnStopActive = makeButton("btn-stop-active", "Skip Frozen / Stop Current", "Abort the current submission if stalled and continue to next queued dealer", "", "frequent");
+    const queueBar = createNode("div", { id: "queue-bar", class: "queue-bar", "data-stalled": "false", hidden: true }, [
+      queueBarText,
+      createNode("div", { class: "queue-bar-actions" }, [btnStopActive]),
+    ]);
     const draftHeading = createNode("h2", { id: "draft-heading", text: "Select a draft" });
     const draftMeta = createNode("div", { class: "vehicle-meta", id: "draft-meta" });
     const linkListing = createNode("a", {
@@ -250,6 +280,7 @@
 
     const editorPane = createNode("section", { class: "editor-pane ui-rubber-scroll", id: "editor-pane", "aria-live": "polite" }, [
       globalStatus,
+      queueBar,
       createNode("div", { class: "vehicle-bar" }, [
         createNode("div", {}, [draftHeading, draftMeta]),
         createNode("div", { class: "link-row" }, [linkListing, linkDealerContact]),
@@ -279,7 +310,7 @@
     const mainWorkspace = createNode("main", { class: "workspace", id: "main-workspace" }, [sidebar, editorPane]);
 
     const btnApprove = makeButton("btn-approve", "Approve & Next", "Save edits and approve this draft", "ui-btn-primary", "frequent");
-    const btnSkip = makeButton("btn-skip", "Skip", "Skip this dealer for now", "", "frequent");
+    const btnSkip = makeButton("btn-skip", "Skip Dealer", "Skip this dealer and move to the next draft", "", "frequent");
     const btnSaveDraft = makeButton("btn-save-draft", "Save Edits", "Save current edits without approving", "", "frequent");
     const btnAiReviseClose = makeButton("btn-ai-revise-close", "Send Notes to AI & Close", "Close window so AI applies requested revisions", "ui-btn-subtle", "rare");
     btnAiReviseClose.hidden = true;
@@ -336,6 +367,7 @@
     const mappingConsentBox = createNode("div", { class: "mapping-phone-fix", id: "mapping-consent-box", hidden: true }, [
       createNode("div", { class: "mapping-phone-row" }, [inputMappingConsent, mappingConsentLabel]),
     ]);
+    const btnMappingSkip = makeButton("btn-mapping-skip", "Skip Dealer", "Skip this dealer and move to next", "", "frequent");
     const btnMappingCancel = makeButton("btn-mapping-cancel", "Back to Edits", "Cancel and edit draft or contact details", "", "frequent");
     const btnMappingFillOnly = makeButton(
       "btn-mapping-fill-only",
@@ -357,7 +389,30 @@
       mappingPhoneBox,
       mappingTable,
       mappingConsentBox,
-      createNode("div", { class: "modal-actions" }, [btnMappingCancel, btnMappingFillOnly, btnMappingFillSubmit]),
+      createNode("div", { class: "modal-actions" }, [btnMappingSkip, btnMappingCancel, btnMappingFillOnly, btnMappingFillSubmit]),
+    ]);
+
+    const closeTitle = createNode("h3", { id: "close-title", text: "Submissions Still Running" });
+    const closeDesc = createNode("p", {
+      class: "setup-intro",
+      id: "close-desc",
+      text: "Would you like to continue these submissions in the background, or cancel them all and close?",
+    });
+    const closeQueueList = createNode("ul", { class: "modal-list", id: "close-queue-list" });
+    const btnCloseStay = makeButton("btn-close-stay", "Stay Open", "Return to the review window", "", "frequent");
+    const btnCloseCancelAll = makeButton("btn-close-cancel-all", "Cancel All & Close", "Stop active and queued submissions immediately and close", "", "rare");
+    const btnCloseContinue = makeButton(
+      "btn-close-continue",
+      "Continue in Background & Close",
+      "Close this window while CarFinder finishes submitting all queued forms in the background",
+      "ui-btn-primary",
+      "rare"
+    );
+    const closeDialog = createNode("dialog", { class: "confirm-dialog ui-mask-reveal", id: "close-dialog", "aria-labelledby": "close-title" }, [
+      closeTitle,
+      closeDesc,
+      closeQueueList,
+      createNode("div", { class: "modal-actions" }, [btnCloseStay, btnCloseCancelAll, btnCloseContinue]),
     ]);
 
     root.appendChild(topbar);
@@ -367,6 +422,7 @@
     root.appendChild(footerBar);
     root.appendChild(confirmDialog);
     root.appendChild(mappingDialog);
+    root.appendChild(closeDialog);
 
     return {
       appShell: root,
@@ -382,6 +438,8 @@
       inputLastName: inputLastName,
       inputContactEmail: inputContactEmail,
       inputContactPhone: inputContactPhone,
+      inputOmitPhoneText: inputOmitPhoneText,
+      inputPhoneOnlyRequired: inputPhoneOnlyRequired,
       btnSaveContact: btnSaveContact,
       contactStatus: contactStatus,
       btnToggleSetup: btnToggleSetup,
@@ -402,6 +460,9 @@
       btnConnectSubmit: btnConnectSubmit,
       setupStatus: setupStatus,
       globalStatus: globalStatus,
+      queueBar: queueBar,
+      queueBarText: queueBarText,
+      btnStopActive: btnStopActive,
       sidebarSummary: sidebarSummary,
       draftList: draftList,
       draftHeading: draftHeading,
@@ -442,9 +503,15 @@
       mappingConsentBox: mappingConsentBox,
       inputMappingConsent: inputMappingConsent,
       mappingConsentLabel: mappingConsentLabel,
+      btnMappingSkip: btnMappingSkip,
       btnMappingCancel: btnMappingCancel,
       btnMappingFillOnly: btnMappingFillOnly,
       btnMappingFillSubmit: btnMappingFillSubmit,
+      closeDialog: closeDialog,
+      closeQueueList: closeQueueList,
+      btnCloseStay: btnCloseStay,
+      btnCloseCancelAll: btnCloseCancelAll,
+      btnCloseContinue: btnCloseContinue,
     };
   }
 
@@ -472,23 +539,55 @@
     showStatus(elements.globalStatus, reason, "error");
   });
 
-  async function apiRequest(url, options) {
+  async function apiRequest(url, options, timeoutMs) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const waitMs = timeoutMs || (url.includes("/api/form/fill") || url.includes("/api/form/inspect-all") ? 55000 : 20000);
+    const timer = controller
+      ? setTimeout(function () {
+          controller.abort();
+        }, waitMs)
+      : null;
     try {
-      const response = await fetch(url, options);
+      const fetchOpts = controller ? { ...(options || {}), signal: controller.signal } : options;
+      const response = await fetch(url, fetchOpts);
       const data = await response.json();
       if (!response.ok || data.error) {
         throw new Error(data.error || "Request failed.");
       }
       return data;
     } catch (err) {
-      throw err instanceof Error ? err : new Error("Network communication error.");
+      if (err && err.name === "AbortError") {
+        throw new Error("Dealer form request timed out.", { cause: err });
+      }
+      throw err instanceof Error ? err : new Error("Network communication error.", { cause: err });
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
+  }
+
+  function hasPendingQueue() {
+    const q = state.queue || {};
+    return Boolean(q.active || (Array.isArray(q.queued) && q.queued.length > 0));
+  }
+
+  function isQueuedListing(listingId) {
+    return Boolean(
+      listingId &&
+        Array.isArray(state.queue.queued) &&
+        state.queue.queued.some(function (item) {
+          return item.listing_id === listingId;
+        })
+    );
+  }
+
+  function isActiveListing(listingId) {
+    return Boolean(listingId && state.queue.active && state.queue.active.listing_id === listingId);
   }
 
   function effectiveState(draft) {
     if (draft.status === "sent") return "sent";
-    if (state.activeSubmitListingId && state.activeSubmitListingId === draft.listing_id) return "submitting";
-    if (draft.listing_id && state.queuedListingIds[draft.listing_id]) return "queued";
+    if (isActiveListing(draft.listing_id)) return "submitting";
+    if (isQueuedListing(draft.listing_id)) return "queued";
     if ((draft.ai_revision_note || "").trim()) return "revise";
     if (draft.approved) return "approved";
     if (draft.status === "skipped") return "skipped";
@@ -524,6 +623,8 @@
     elements.inputLastName.value = state.contact.last_name || "";
     elements.inputContactEmail.value = state.contact.email || "";
     elements.inputContactPhone.value = state.contact.phone || "";
+    elements.inputOmitPhoneText.checked = Boolean(state.contact.omit_phone_in_text);
+    elements.inputPhoneOnlyRequired.checked = Boolean(state.contact.phone_only_if_required);
   }
 
   function renderAccount() {
@@ -620,7 +721,7 @@
       elements.draftList.appendChild(btn);
     });
 
-    const queueCount = state.submitQueue.length + (state.activeSubmitListingId ? 1 : 0);
+    const queueCount = (state.queue.queued ? state.queue.queued.length : 0) + (state.queue.active ? 1 : 0);
     const queueSuffix = queueCount > 0 ? `, ${queueCount} submitting` : "";
     elements.sidebarSummary.textContent = `${approvedCount} approved, ${sentCount} sent, ${reviseCount} AI edits${queueSuffix}`;
     if (hasEmailRecipients()) {
@@ -638,9 +739,7 @@
       return;
     }
     const isSent = draft.status === "sent";
-    const isBusySubmit = Boolean(
-      draft.listing_id && (state.activeSubmitListingId === draft.listing_id || state.queuedListingIds[draft.listing_id])
-    );
+    const isBusySubmit = isActiveListing(draft.listing_id) || isQueuedListing(draft.listing_id);
     const headingVehicle = draft.vehicle_label || draft.listing_id || "Vehicle Draft";
     elements.draftHeading.textContent = `#${draft.rank || state.selectedIndex + 1} ${headingVehicle}`;
     const dist = draft.distance_miles ? `${Math.round(draft.distance_miles)} mi` : "";
@@ -679,9 +778,9 @@
     if (!hasToEmail) {
       elements.btnApprove.textContent = isSent
         ? "Sent"
-        : state.activeSubmitListingId === draft.listing_id
+        : isActiveListing(draft.listing_id)
           ? "Submitting in Background..."
-          : state.queuedListingIds[draft.listing_id]
+          : isQueuedListing(draft.listing_id)
             ? "Queued in Background..."
             : "Verify & Fill Form";
     } else {
@@ -690,13 +789,21 @@
     if (draft.listing_id && state.submitNotes[draft.listing_id] && !isSent) {
       elements.formNote.textContent = state.submitNotes[draft.listing_id];
     }
-    elements.btnSkip.disabled = isSent;
+    elements.btnSkip.disabled = isSent || isActiveListing(draft.listing_id);
     elements.btnSaveDraft.disabled = isSent;
     state.dirty = false;
   }
 
   function formCacheKey(draft) {
-    const contactSig = `${state.contact.first_name}|${state.contact.last_name}|${state.contact.email}|${state.contact.phone}|${(draft.body || "").length}`;
+    const contactSig = [
+      state.contact.first_name,
+      state.contact.last_name,
+      state.contact.email,
+      state.contact.phone,
+      Boolean(state.contact.omit_phone_in_text),
+      Boolean(state.contact.phone_only_if_required),
+      (draft.body || "").length,
+    ].join("|");
     return `${draft.listing_id}:${contactSig}`;
   }
 
@@ -884,31 +991,156 @@
     }
   }
 
-  async function finishAndClose(action, button) {
-    if (state.queueRunning || state.submitQueue.length > 0 || state.activeSubmitListingId) {
-      const remaining = state.submitQueue.length + (state.activeSubmitListingId ? 1 : 0);
-      showStatus(
-        elements.globalStatus,
-        `Still finishing ${remaining} background submission(s). Wait until they finish before closing.`,
-        "info"
-      );
+  function renderQueueBar() {
+    const active = state.queue.active;
+    const queued = Array.isArray(state.queue.queued) ? state.queue.queued : [];
+    if (!active && queued.length === 0) {
+      elements.queueBar.hidden = true;
       return;
     }
-    await saveCurrentIfDirty();
-    pulseConfirm(button);
-    const result = await apiRequest("/api/finish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: action }),
+    elements.queueBar.hidden = false;
+    const stalled = Boolean(active && active.stalled);
+    elements.queueBar.dataset.stalled = String(stalled);
+    const parts = [];
+    if (active) {
+      const rankTag = active.rank ? `#${active.rank} ` : "";
+      const sec = Math.round(Number(active.elapsed_seconds || 0));
+      if (stalled) {
+        parts.push(`${rankTag}${active.dealer_name} is taking longer than usual (${sec}s) and may be stuck`);
+      } else {
+        parts.push(`Submitting ${rankTag}${active.dealer_name} in background (${sec}s)`);
+      }
+    }
+    if (queued.length > 0) {
+      parts.push(`${queued.length} queued next`);
+    }
+    elements.queueBarText.textContent = parts.join(" | ");
+    elements.btnStopActive.hidden = !active;
+  }
+
+  function applyServerQueue(queuePayload, draftsPayload) {
+    const incoming = queuePayload || { running: false, active: null, queued: [], results: {} };
+    state.queue = {
+      running: Boolean(incoming.running),
+      active: incoming.active || null,
+      queued: Array.isArray(incoming.queued) ? incoming.queued : [],
+      results: incoming.results || {},
+    };
+    if (Array.isArray(draftsPayload)) {
+      if (state.dirty && state.drafts[state.selectedIndex]) {
+        const curLid = state.drafts[state.selectedIndex].listing_id;
+        draftsPayload.forEach(function (srvDraft, idx) {
+          if (srvDraft.listing_id === curLid && state.dirty) {
+            state.drafts[idx].status = srvDraft.status;
+            state.drafts[idx].approved = srvDraft.approved;
+          } else {
+            state.drafts[idx] = srvDraft;
+          }
+        });
+      } else {
+        state.drafts = draftsPayload;
+      }
+    }
+    Object.entries(state.queue.results).forEach(function (pair) {
+      const lid = pair[0];
+      const res = pair[1] || {};
+      const fin = Number(res.finished_at || 0);
+      if (fin > Number(state.seenResultTimes[lid] || 0)) {
+        state.seenResultTimes[lid] = fin;
+        state.submitNotes[lid] = res.message || "";
+        const dealerObj = state.drafts.find(function (d) {
+          return d.listing_id === lid;
+        });
+        const label = (dealerObj && dealerObj.dealer_name) || lid;
+        const tone = res.submitted ? "success" : res.has_captcha ? "info" : "error";
+        showStatus(elements.globalStatus, `${label}: ${res.message}`, tone);
+      }
     });
-    showStatus(
-      elements.globalStatus,
-      result.message || "Saved. This window can now close while CarFinder continues.",
-      "success"
-    );
-    setTimeout(function () {
-      window.close();
-    }, 180);
+    renderQueueBar();
+    renderSidebar();
+    renderEditor();
+    if (elements.closeDialog.open) {
+      renderCloseDialogContent();
+    }
+    if (state.queue.running) {
+      ensureQueuePolling();
+    } else if (state.pollTimer !== null) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function ensureQueuePolling() {
+    if (state.pollTimer !== null) return;
+    state.pollTimer = setInterval(async function () {
+      try {
+        const data = await apiRequest("/api/state", { method: "GET" }, 5000);
+        applyServerQueue(data.queue, data.drafts);
+      } catch (_err) {
+        return;
+      }
+    }, 1000);
+  }
+
+  function renderCloseDialogContent() {
+    elements.closeQueueList.textContent = "";
+    const active = state.queue.active;
+    const queued = Array.isArray(state.queue.queued) ? state.queue.queued : [];
+    if (active) {
+      const rankTag = active.rank ? `#${active.rank} ` : "";
+      const sec = Math.round(Number(active.elapsed_seconds || 0));
+      elements.closeQueueList.appendChild(
+        createNode("li", { text: `Submitting now: ${rankTag}${active.dealer_name} (${sec}s elapsed)` })
+      );
+    }
+    queued.forEach(function (job) {
+      const rankTag = job.rank ? `#${job.rank} ` : "";
+      elements.closeQueueList.appendChild(createNode("li", { text: `Queued next: ${rankTag}${job.dealer_name}` }));
+    });
+  }
+
+  function openCloseDialog(action, button) {
+    state.pendingCloseAction = action;
+    state.pendingCloseButton = button;
+    renderCloseDialogContent();
+    elements.mainWorkspace.setAttribute("inert", "");
+    elements.closeDialog.showModal();
+  }
+
+  function closeCloseDialog() {
+    if (elements.closeDialog.open) {
+      elements.closeDialog.close();
+    }
+    elements.mainWorkspace.removeAttribute("inert");
+  }
+
+  async function finishAndClose(action, button, bgChoice) {
+    if (!bgChoice && hasPendingQueue()) {
+      openCloseDialog(action, button);
+      return;
+    }
+    closeCloseDialog();
+    await saveCurrentIfDirty();
+    state.closingConfirmed = true;
+    pulseConfirm(button);
+    try {
+      const result = await apiRequest("/api/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: action, background: bgChoice || "" }),
+      });
+      showStatus(
+        elements.globalStatus,
+        result.message || "Saved. This window can now close while CarFinder continues.",
+        "success"
+      );
+      setTimeout(function () {
+        window.close();
+      }, 180);
+    } catch (err) {
+      state.closingConfirmed = false;
+      showStatus(elements.globalStatus, err.message, "error");
+    }
   }
 
   function openConfirmModal() {
@@ -1076,31 +1308,32 @@
       toggleContactDrawer(false);
     });
 
-    [elements.inputFirstName, elements.inputLastName, elements.inputContactEmail, elements.inputContactPhone].forEach(function (inp) {
-      inp.addEventListener("input", function () {
-        state.contact.first_name = elements.inputFirstName.value.trim();
-        state.contact.last_name = elements.inputLastName.value.trim();
-        state.contact.email = elements.inputContactEmail.value.trim();
-        state.contact.phone = elements.inputContactPhone.value.trim();
-        const fullName = `${state.contact.first_name} ${state.contact.last_name}`.trim() || "[Your Name]";
-        const signoffBlock = state.contact.phone ? `$1\n${fullName}\n${state.contact.phone}\n` : `$1\n${fullName}\n`;
-        const updatedBody = elements.fieldBody.value.replace(/(Best,|Thank you,)\s*\n[^\n]*(?:\n[^\n]+)?\s*$/, signoffBlock);
-        if (updatedBody !== elements.fieldBody.value) {
-          elements.fieldBody.value = updatedBody;
-          if (state.drafts[state.selectedIndex]) {
-            state.drafts[state.selectedIndex].body = updatedBody;
-          }
-          state.dirty = true;
+    function updateContactStateFromInputs() {
+      state.contact.first_name = elements.inputFirstName.value.trim();
+      state.contact.last_name = elements.inputLastName.value.trim();
+      state.contact.email = elements.inputContactEmail.value.trim();
+      state.contact.phone = elements.inputContactPhone.value.trim();
+      state.contact.omit_phone_in_text = Boolean(elements.inputOmitPhoneText.checked);
+      state.contact.phone_only_if_required = Boolean(elements.inputPhoneOnlyRequired.checked);
+      const fullName = `${state.contact.first_name} ${state.contact.last_name}`.trim() || "[Your Name]";
+      const signoffPhone = state.contact.omit_phone_in_text ? "" : state.contact.phone;
+      const signoffBlock = signoffPhone ? `$1\n${fullName}\n${signoffPhone}\n` : `$1\n${fullName}\n`;
+      const updatedBody = elements.fieldBody.value.replace(/(Best,|Thank you,)\s*\n[^\n]*(?:\n[^\n]+)?\s*$/, signoffBlock);
+      if (updatedBody !== elements.fieldBody.value) {
+        elements.fieldBody.value = updatedBody;
+        if (state.drafts[state.selectedIndex]) {
+          state.drafts[state.selectedIndex].body = updatedBody;
         }
-        const currentDraft = state.drafts[state.selectedIndex];
-        if (currentDraft && !(currentDraft.to_email || "").trim() && currentDraft.status !== "sent") {
-          loadAndRenderFormPreview(state.selectedIndex);
-        }
-      });
-    });
+        state.dirty = true;
+      }
+      state.formPreviews = {};
+      const currentDraft = state.drafts[state.selectedIndex];
+      if (currentDraft && !(currentDraft.to_email || "").trim() && currentDraft.status !== "sent") {
+        loadAndRenderFormPreview(state.selectedIndex);
+      }
+    }
 
-    elements.contactForm.addEventListener("submit", async function (event) {
-      event.preventDefault();
+    async function persistContactProfile(statusMsg) {
       elements.btnSaveContact.disabled = true;
       try {
         const res = await apiRequest("/api/contact/update", {
@@ -1111,6 +1344,8 @@
             last_name: elements.inputLastName.value.trim(),
             email: elements.inputContactEmail.value.trim(),
             phone: elements.inputContactPhone.value.trim(),
+            omit_phone_in_text: Boolean(elements.inputOmitPhoneText.checked),
+            phone_only_if_required: Boolean(elements.inputPhoneOnlyRequired.checked),
           }),
         });
         state.contact = res.contact;
@@ -1121,13 +1356,38 @@
         renderSidebar();
         renderEditor();
         pulseConfirm(elements.btnSaveContact);
-        showStatus(elements.contactStatus, "Saved your name, email, and phone for form fills and quote signoffs.", "success");
+        showStatus(elements.contactStatus, statusMsg, "success");
       } catch (err) {
         showStatus(elements.contactStatus, err.message, "error");
       } finally {
         elements.btnSaveContact.disabled = false;
       }
+    }
+
+    [elements.inputFirstName, elements.inputLastName, elements.inputContactEmail, elements.inputContactPhone].forEach(function (inp) {
+      inp.addEventListener("input", updateContactStateFromInputs);
     });
+
+    [elements.inputOmitPhoneText, elements.inputPhoneOnlyRequired].forEach(function (chk) {
+      chk.addEventListener("change", function () {
+        updateContactStateFromInputs();
+        persistContactProfile("Saved updated phone preferences for messages and dealer forms.");
+      });
+    });
+
+    elements.contactForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      await persistContactProfile("Saved your name, email, phone, and privacy preferences.");
+    });
+
+    async function skipCurrentDraft(closeMappingFirst) {
+      if (closeMappingFirst) {
+        closeMappingModal();
+      }
+      await saveDraftToServer({ approved: false, status: "skipped" });
+      pulseConfirm(elements.btnSkip);
+      advanceToNextPending();
+    }
 
     async function fillOnlyDraftInBrowser(targetIndex, formHref, consentAcknowledged) {
       const targetDraft = state.drafts[targetIndex];
@@ -1162,88 +1422,58 @@
       }
     }
 
-    async function drainSubmitQueue() {
-      if (state.queueRunning) return;
-      state.queueRunning = true;
+    async function enqueueBackgroundSubmit(targetIndex, formHref, consentAcknowledged) {
+      const targetDraft = state.drafts[targetIndex];
+      if (!targetDraft || !targetDraft.listing_id) return;
       try {
-        while (state.submitQueue.length > 0) {
-          const job = state.submitQueue.shift();
-          if (!job) continue;
-          delete state.queuedListingIds[job.listingId];
-          state.activeSubmitListingId = job.listingId;
-          renderSidebar();
-          renderEditor();
-          showStatus(
-            elements.globalStatus,
-            `Submitting ${job.dealerName} in background... (${state.submitQueue.length} remaining in queue)`,
-            "info"
-          );
-          try {
-            const res = await apiRequest("/api/form/fill", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                index: job.index,
-                form_url: job.formUrl,
-                submit: true,
-                consent_acknowledged: Boolean(job.consentAck),
-              }),
-            });
-            const matchIdx = state.drafts.findIndex(function (d) {
-              return d.listing_id === job.listingId;
-            });
-            const writeIdx = matchIdx >= 0 ? matchIdx : job.index;
-            if (res.draft) {
-              state.drafts[writeIdx] = res.draft;
-            }
-            state.submitNotes[job.listingId] = res.message || "";
-            const tone = res.submitted ? "success" : res.has_captcha ? "info" : "error";
-            showStatus(elements.globalStatus, `${job.dealerName}: ${res.message}`, tone);
-          } catch (err) {
-            state.submitNotes[job.listingId] = err.message || "Background submit failed.";
-            showStatus(elements.globalStatus, `${job.dealerName}: ${err.message}`, "error");
-          } finally {
-            state.activeSubmitListingId = "";
-            renderSidebar();
-            renderEditor();
-          }
-        }
-      } finally {
-        state.queueRunning = false;
-        state.activeSubmitListingId = "";
-        renderSidebar();
-        renderEditor();
+        const data = await apiRequest("/api/form/queue", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            index: targetIndex,
+            form_url: formHref,
+            consent_acknowledged: Boolean(consentAcknowledged),
+          }),
+        });
+        applyServerQueue(data.queue, data.drafts);
+        advanceToNextPending();
+        const totalWaiting = (state.queue.queued ? state.queue.queued.length : 0) + (state.queue.active ? 1 : 0);
+        showStatus(
+          elements.globalStatus,
+          `Queued ${targetDraft.dealer_name || "dealer"} for background submission (${totalWaiting} active). You can move to the next dealer or close to continue in background.`,
+          "info"
+        );
+      } catch (err) {
+        showStatus(elements.globalStatus, err.message || "Failed to queue background submission.", "error");
       }
     }
 
-    function enqueueBackgroundSubmit(targetIndex, formHref, consentAcknowledged) {
-      const targetDraft = state.drafts[targetIndex];
-      if (!targetDraft || !targetDraft.listing_id) return;
-      if (state.activeSubmitListingId === targetDraft.listing_id || state.queuedListingIds[targetDraft.listing_id]) {
-        return;
+    elements.btnStopActive.addEventListener("click", async function () {
+      const active = state.queue.active;
+      if (!active) return;
+      elements.btnStopActive.disabled = true;
+      try {
+        const data = await apiRequest("/api/form/queue/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ listing_id: active.listing_id, mark_skipped: false }),
+        });
+        applyServerQueue(data.queue, data.drafts);
+        showStatus(elements.globalStatus, `Stopped waiting on ${active.dealer_name}. Moving to next queued dealer.`, "info");
+      } catch (err) {
+        showStatus(elements.globalStatus, err.message, "error");
+      } finally {
+        elements.btnStopActive.disabled = false;
       }
-      state.queuedListingIds[targetDraft.listing_id] = true;
-      state.submitQueue.push({
-        index: targetIndex,
-        listingId: targetDraft.listing_id,
-        dealerName: targetDraft.dealer_name || targetDraft.listing_id,
-        formUrl: formHref,
-        consentAck: Boolean(consentAcknowledged),
-      });
-      renderSidebar();
-      renderEditor();
-      const totalWaiting = state.submitQueue.length + (state.activeSubmitListingId ? 1 : 0);
-      showStatus(
-        elements.globalStatus,
-        `Queued ${targetDraft.dealer_name || "dealer"} for background submission (${totalWaiting} active). You can move to the next dealer now.`,
-        "info"
-      );
-      drainSubmitQueue();
-    }
+    });
 
     elements.btnInspectAllForms.addEventListener("click", function () {
       toggleMoreMenu(false);
       inspectAllFormsInBackground(true);
+    });
+
+    elements.btnMappingSkip.addEventListener("click", function () {
+      skipCurrentDraft(true);
     });
 
     elements.btnMappingCancel.addEventListener("click", closeMappingModal);
@@ -1264,6 +1494,8 @@
             last_name: state.contact.last_name,
             email: state.contact.email,
             phone: phone,
+            omit_phone_in_text: Boolean(state.contact.omit_phone_in_text),
+            phone_only_if_required: Boolean(state.contact.phone_only_if_required),
           }),
         });
         state.contact = res.contact;
@@ -1360,7 +1592,7 @@
       pulseConfirm(elements.btnOpenTwoStep);
       await openExternalUrl(
         twoStepUrl,
-        "Opened 2-Step Verification settings. Enable it there before opening Get App Passcode, or send directly from More options -> Open in Gmail Web."
+        "Opened 2-Step Verification settings. Enable it there before opening Get App Passcode, or send directly via Open in Gmail Web under More options."
       );
     });
 
@@ -1422,10 +1654,8 @@
       }
     });
 
-    elements.btnSkip.addEventListener("click", async function () {
-      await saveDraftToServer({ approved: false, status: "skipped" });
-      pulseConfirm(elements.btnSkip);
-      advanceToNextPending();
+    elements.btnSkip.addEventListener("click", function () {
+      skipCurrentDraft(false);
     });
 
     elements.btnApproveAll.addEventListener("click", async function () {
@@ -1506,21 +1736,40 @@
     });
 
     elements.btnAiReviseClose.addEventListener("click", function () {
-      finishAndClose("request_ai_edits", elements.btnAiReviseClose);
+      finishAndClose("request_ai_edits", elements.btnAiReviseClose, "");
     });
 
     elements.btnDoneClose.addEventListener("click", function () {
       toggleMoreMenu(false);
-      finishAndClose("done", elements.btnDoneClose);
+      finishAndClose("done", elements.btnDoneClose, "");
     });
 
     elements.btnCloseTop.addEventListener("click", function () {
-      finishAndClose("done", elements.btnCloseTop);
+      finishAndClose("done", elements.btnCloseTop, "");
+    });
+
+    elements.btnCloseStay.addEventListener("click", closeCloseDialog);
+
+    elements.btnCloseCancelAll.addEventListener("click", function () {
+      finishAndClose(state.pendingCloseAction || "done", state.pendingCloseButton || elements.btnCloseCancelAll, "cancel");
+    });
+
+    elements.btnCloseContinue.addEventListener("click", function () {
+      finishAndClose(state.pendingCloseAction || "done", state.pendingCloseButton || elements.btnCloseContinue, "continue");
+    });
+
+    window.addEventListener("beforeunload", function (event) {
+      if (hasPendingQueue() && !state.closingConfirmed) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
     });
 
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
-        if (elements.mappingDialog.open) {
+        if (elements.closeDialog.open) {
+          closeCloseDialog();
+        } else if (elements.mappingDialog.open) {
           closeMappingModal();
         } else if (elements.confirmDialog.open) {
           closeConfirmModal();
@@ -1535,6 +1784,10 @@
     });
 
     elements.mappingDialog.addEventListener("close", function () {
+      elements.mainWorkspace.removeAttribute("inert");
+    });
+
+    elements.closeDialog.addEventListener("close", function () {
       elements.mainWorkspace.removeAttribute("inert");
     });
   }
@@ -1552,10 +1805,15 @@
           state.account = preloaded.account || state.account;
           state.contact = preloaded.contact || state.contact;
           state.drafts = preloaded.drafts;
+          const firstPendingInit = state.drafts.findIndex(function (d) {
+            return d.status !== "sent" && d.status !== "skipped";
+          });
+          if (firstPendingInit >= 0) {
+            state.selectedIndex = firstPendingInit;
+          }
           renderContactFields();
           renderAccount();
-          renderSidebar();
-          renderEditor();
+          applyServerQueue(preloaded.queue, preloaded.drafts);
         }
       } catch (_parseErr) {
         state.drafts = [];
@@ -1568,8 +1826,7 @@
       state.drafts = data.drafts;
       renderContactFields();
       renderAccount();
-      renderSidebar();
-      renderEditor();
+      applyServerQueue(data.queue, data.drafts);
       if (!hasEmailRecipients()) {
         inspectAllFormsInBackground(false);
       }
