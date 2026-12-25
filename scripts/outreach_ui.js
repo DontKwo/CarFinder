@@ -763,6 +763,7 @@
     elements.fieldTo.value = draft.to_email || "";
     elements.fieldSubject.value = draft.subject || "";
     elements.fieldBody.value = draft.body || "";
+    elements.fieldBody.dataset.listingId = draft.listing_id || "";
     elements.fieldAiNote.value = draft.ai_revision_note || "";
     const hasToEmail = Boolean((draft.to_email || "").trim());
     elements.missingEmailHint.hidden = hasToEmail;
@@ -937,15 +938,18 @@
     }
   }
 
-  async function saveDraftToServer(overrides) {
-    const draft = state.drafts[state.selectedIndex];
+  async function saveDraftToServer(overrides, explicitIndex) {
+    const targetIndex = typeof explicitIndex === "number" ? explicitIndex : state.selectedIndex;
+    const draft = state.drafts[targetIndex];
     if (!draft) return;
+    const matchesDom = elements.fieldBody.dataset.listingId === String(draft.listing_id || "");
     const payload = {
-      index: state.selectedIndex,
-      to_email: elements.fieldTo.value.trim(),
-      subject: elements.fieldSubject.value,
-      body: elements.fieldBody.value,
-      ai_revision_note: elements.fieldAiNote.value.trim(),
+      index: targetIndex,
+      listing_id: draft.listing_id || "",
+      to_email: matchesDom ? elements.fieldTo.value.trim() : (draft.to_email || ""),
+      subject: matchesDom ? elements.fieldSubject.value : (draft.subject || ""),
+      body: matchesDom ? elements.fieldBody.value : (draft.body || ""),
+      ai_revision_note: matchesDom ? elements.fieldAiNote.value.trim() : (draft.ai_revision_note || ""),
       approved: draft.approved,
       status: draft.status,
       ...overrides,
@@ -955,10 +959,12 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    state.drafts[state.selectedIndex] = data.draft;
-    state.dirty = false;
+    state.drafts[targetIndex] = data.draft;
+    if (targetIndex === state.selectedIndex) {
+      state.dirty = false;
+      renderEditor();
+    }
     renderSidebar();
-    renderEditor();
   }
 
   async function saveCurrentIfDirty() {
@@ -1530,7 +1536,7 @@
       const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
       const consentAck = Boolean(elements.inputMappingConsent.checked);
       closeMappingModal();
-      await saveDraftToServer({ approved: true, status: "draft" });
+      await saveDraftToServer({ approved: true, status: "draft" }, targetIndex);
       await fillOnlyDraftInBrowser(targetIndex, formHref, consentAck);
     });
 
@@ -1539,7 +1545,7 @@
       const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
       const consentAck = Boolean(elements.inputMappingConsent.checked);
       closeMappingModal();
-      await saveDraftToServer({ approved: true, status: "draft" });
+      await saveDraftToServer({ approved: true, status: "draft" }, targetIndex);
       enqueueBackgroundSubmit(targetIndex, formHref, consentAck);
     });
 

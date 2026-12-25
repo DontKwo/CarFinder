@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,6 +14,8 @@ from carkit.model import score_listings
 from carkit.negotiation import compute_negotiation_targets
 from carkit.report import write_outreach_drafts
 from scripts.form_helper import (
+    _build_browser_autofill_script,
+    _build_submit_readiness_script,
     _verify_submission_after_click,
     compact_message_for_limit,
     parse_html_form_fields,
@@ -730,12 +733,29 @@ class ScriptTests(unittest.TestCase):
                 with urllib.request.urlopen(req_can, timeout=5) as resp_can:
                     can_data = json.loads(resp_can.read().decode("utf-8"))
                 self.assertTrue(can_data["ok"])
+
+                # Mismatched listing_id on /api/draft/update must fail instead of overwriting another dealer's text.
+                req_bad_lid = urllib.request.Request(
+                    f"{base}/api/draft/update",
+                    data=json.dumps({"index": 1, "listing_id": "d_q1", "subject": "Corrupted"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_bad_lid, timeout=5)
+                self.assertEqual(ctx_err.exception.code, 400)
             finally:
                 gate.set()
                 srv_state["queue_state"]["stop_worker"].set()
                 srv_state["queue_state"]["wakeup"].set()
                 server.shutdown()
                 server.server_close()
+
+        autofill_js = _build_browser_autofill_script(draft, contact_req_only, consent_acknowledged=True)
+        self.assertIn('FocusEvent("focusout", { bubbles: true })', autofill_js)
+        readiness_js = _build_submit_readiness_script()
+        self.assertIn("DealeronLead", readiness_js)
+        self.assertIn("focusout", readiness_js)
 
 
 if __name__ == "__main__":

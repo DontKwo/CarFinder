@@ -784,6 +784,9 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                         drafts = load_drafts(drafts_dir)
                         idx = int(body["index"])
                         path, draft = drafts[idx]
+                        expected_lid = str(body.get("listing_id", "")).strip()
+                        if expected_lid and expected_lid != str(draft.get("listing_id", "")).strip():
+                            raise ValueError("Draft selection changed; skipped saving onto wrong dealer.")
                         for key in ("to_email", "subject", "body", "ai_revision_note", "status"):
                             if key in body:
                                 draft[key] = body[key]

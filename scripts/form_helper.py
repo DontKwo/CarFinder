@@ -818,19 +818,23 @@ def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, A
         cdp = _CdpConnection(ws_url)
         _deny_browser_permissions(cdp)
         try:
+            cdp.eval(_dismiss_cookie_banners_script())
             cta_probe = (
                 "Boolean(Array.from(document.querySelectorAll('a,button,[role=tab],[role=button]')).find(el => "
                 "!el.closest('header,nav,footer') && "
                 "/^(send us a message|confirm availability|check availability|get quote|get e-?price|e-?price|message us|email us|inquire|request info|contact sales)$/i"
                 ".test((el.textContent||'').replace(/\\s+/g,' ').trim()) && el.getBoundingClientRect().width > 12))"
             )
-            for _ in range(20):
+            for step in range(30):
+                if step in (2, 8, 16):
+                    cdp.eval(_dismiss_cookie_banners_script())
                 probe = cdp.eval(_collect_inputs_script())
                 if isinstance(probe, dict) and probe.get("hasFormInputs"):
                     break
                 if cdp.eval(cta_probe):
                     break
                 time.sleep(0.25)
+            cdp.eval(_dismiss_cookie_banners_script())
             _reveal_dealer_form_modals(cdp)
             final_probe = cdp.eval(_collect_inputs_script())
             if isinstance(final_probe, dict):
@@ -999,6 +1003,7 @@ _AUTOFILL_BODY_JS = """
   const radioSelected = new Set();
   const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
   const setNative = (el, val) => {
+    el.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     el.focus();
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
@@ -1006,7 +1011,9 @@ _AUTOFILL_BODY_JS = """
     else el.value = val;
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
-    el.dispatchEvent(new Event("blur", { bubbles: true }));
+    el.blur();
+    el.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
   };
 
   for (const pair of visibleCandidates) {
@@ -1199,6 +1206,31 @@ def _build_post_fill_validation_script(compact_300: str, compact_250: str) -> st
 }})()"""
 
 
+def _build_submit_readiness_script() -> str:
+    """Ensure deferred focusout lead-token requests and active AJAX settle before clicking Submit."""
+    return """(() => {
+  const busyAjax = Boolean(window.$ && typeof window.$.active === "number" && window.$.active > 0);
+  const hasPendingToken = Boolean(
+    window.DealeronLead &&
+    window.DealeronLead.token &&
+    window.DealeronLead.token.value == null
+  );
+  if (hasPendingToken && !busyAjax) {
+    const firstInput = Array.from(document.querySelectorAll("form input, form textarea, form select")).find(
+      el => el.value && el.getBoundingClientRect().width > 4
+    );
+    if (firstInput) {
+      firstInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    }
+    if (typeof window.DealeronLead.begin === "function") {
+      window.DealeronLead.begin();
+    }
+  }
+  const ready = document.readyState !== "loading" && !busyAjax && !hasPendingToken;
+  return { ready, readyState: document.readyState, busyAjax, hasPendingToken };
+})()"""
+
+
 def _dismiss_cookie_banners_script() -> str:
     return """(() => {
   const rejectRx = /deny|reject|decline|necessary only|dismiss|close|no thanks/i;
@@ -1368,8 +1400,9 @@ def _run_cdp_autofill_loop(
         except (OSError, RuntimeError, ValueError):
             result = None
 
-        # Phase A: Poll until form controls appear, cancelled, or fill deadline reached.
-        for step in range(25):
+        # Phase A: Wait for DOM scripts/banners to settle, then fill form controls once.
+        ready_checks = 0
+        for step in range(28):
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
@@ -1377,7 +1410,16 @@ def _run_cdp_autofill_loop(
                 timed_out = True
                 break
             try:
-                if step in (4, 9, 14, 19):
+                doc_state = str(cdp.eval("document.readyState") or "")
+                if doc_state == "loading":
+                    time.sleep(0.3)
+                    continue
+                if doc_state == "interactive" and ready_checks < 4:
+                    ready_checks += 1
+                    time.sleep(0.35)
+                    continue
+                cdp.eval(_dismiss_cookie_banners_script())
+                if step in (3, 7, 12, 17, 22):
                     _reveal_dealer_form_modals(cdp)
                 probe = cdp.eval(script)
                 if isinstance(probe, dict) and probe.get("filled"):
@@ -1392,16 +1434,28 @@ def _run_cdp_autofill_loop(
         if not result and not cancelled and not timed_out and time.monotonic() >= deadline:
             timed_out = True
 
-        # Phase B: Validate once and perform a single bounded submit attempt without re-looping on timeouts.
+        # Phase B: Wait for async lead tokens/AJAX, validate once, and perform a single bounded submit attempt.
         if result and result.get("filled") and not cancelled and not timed_out:
             try:
-                time.sleep(0.35)
+                if submit:
+                    readiness_js = _build_submit_readiness_script()
+                    wait_until = min(deadline, time.monotonic() + 4.5)
+                    while time.monotonic() < wait_until:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                        state_info = cdp.eval(readiness_js)
+                        if isinstance(state_info, dict) and state_info.get("ready"):
+                            break
+                        time.sleep(0.25)
+                else:
+                    time.sleep(0.35)
                 validation_result = cdp.eval(validation_script)
                 if isinstance(validation_result, dict):
                     validation_errors = list(validation_result.get("errors", []))
                 missing_now = list(result.get("missingRequired", []))
                 captcha_now = bool(result.get("hasCaptcha", False))
-                if submit and not captcha_now and not missing_now and not validation_errors:
+                if submit and not cancelled and not captcha_now and not missing_now and not validation_errors:
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                     elif time.monotonic() >= deadline:
