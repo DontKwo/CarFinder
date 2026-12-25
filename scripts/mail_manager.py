@@ -65,7 +65,14 @@ def mail_config_path(profile_dir: Path) -> Path:
 
 def load_drafts(drafts_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
     """Load draft JSON files paired with their file paths."""
-    return [(path, json.loads(path.read_text(encoding="utf-8"))) for path in sorted(drafts_dir.glob("*.json"))]
+    items: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted(drafts_dir.glob("*.json")):
+        if path.name.startswith("."):
+            continue
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and "listing_id" in payload:
+            items.append((path, payload))
+    return items
 
 
 def save_draft(json_path: Path, payload: dict[str, Any]) -> None:
@@ -411,7 +418,15 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
         def do_GET(self) -> None:
             route = self.path.split("?")[0]
             if route == "/":
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", _load_ui_asset("outreach_ui.html"))
+                with lock:
+                    drafts = [item[1] for item in load_drafts(drafts_dir)]
+                    account = _safe_account_summary(profile_dir)
+                initial_json = json.dumps({"account": account, "drafts": drafts}).replace("</", "<\\/")
+                html_bytes = _load_ui_asset("outreach_ui.html").decode("utf-8").replace(
+                    '<script id="initial-state" type="application/json">{}</script>',
+                    f'<script id="initial-state" type="application/json">{initial_json}</script>',
+                )
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes.encode("utf-8"))
                 return
             if route == "/theme.css":
                 self._send_bytes(HTTPStatus.OK, "text/css; charset=utf-8", _load_ui_asset("theme.css"))

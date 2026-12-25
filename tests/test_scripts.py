@@ -111,11 +111,13 @@ class ScriptTests(unittest.TestCase):
             profile_dir.mkdir()
             drafts_dir.mkdir()
             draft_file = drafts_dir / "01_demo.json"
+            (drafts_dir / ".ui_session.json").write_text('{"port": 55555, "pid": 1}', encoding="utf-8")
             save_draft(
                 draft_file,
                 {
                     "listing_id": "demo",
                     "rank": 1,
+                    "vehicle_label": "2026 Sample Hybrid SUV",
                     "dealer_name": "Sample Motors",
                     "to_email": "sales@example.com",
                     "subject": "Quote Request",
