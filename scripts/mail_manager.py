@@ -8,7 +8,6 @@ import importlib
 import json
 import os
 import re
-import shutil
 import smtplib
 import ssl
 import subprocess
@@ -29,6 +28,7 @@ from typing import Any
 
 _form_helper = importlib.import_module("scripts.form_helper" if __package__ == "scripts" else "form_helper")
 fill_contact_form_in_browser = _form_helper.fill_contact_form_in_browser
+find_chromium_executable = _form_helper.find_chromium_executable
 inspect_contact_form = _form_helper.inspect_contact_form
 resolve_form_url = _form_helper.resolve_form_url
 
@@ -111,11 +111,14 @@ def load_contact_profile(profile_dir: Path) -> dict[str, str]:
 
 
 def _rewrite_draft_signoff(body: str, full_name: str, phone: str) -> str:
-    """Update the trailing Thank-you signoff block while keeping the rest of the message intact."""
-    replacement = f"Thank you,\n{full_name or '[Your Name]'}"
+    """Update the trailing signoff block (`Best,` or `Thank you,`) while preserving the message."""
+    pattern = re.compile(r"(Best,|Thank you,)\s*\n[^\n]*(?:\n[^\n]+)?\s*$")
+    match = pattern.search(body.rstrip() + "\n")
+    greeting = match.group(1) if match else "Best,"
+    replacement = f"{greeting}\n{full_name or '[Your Name]'}"
     if phone:
         replacement += f"\n{phone}"
-    updated, count = re.subn(r"Thank you,\s*\n[^\n]*(?:\n[^\n]+)?\s*$", replacement + "\n", body.rstrip() + "\n")
+    updated, count = pattern.subn(replacement + "\n", body.rstrip() + "\n")
     return updated if count else body
 
 
@@ -403,22 +406,8 @@ def _safe_account_summary(profile_dir: Path) -> dict[str, Any]:
     return {"connected": bool(addr and cfg.get("password")), "email": addr, "provider": str(cfg.get("provider", ""))}
 
 
-def _find_chromium_app_browser() -> str | None:
-    if sys.platform == "win32":
-        candidates = []
-        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-            base = os.environ.get(env_key)
-            if base:
-                candidates.append(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
-                candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
-        for candidate in candidates:
-            if candidate.exists():
-                return str(candidate)
-    return shutil.which("msedge") or shutil.which("google-chrome") or shutil.which("chromium")
-
-
 def _launch_app_window(url: str) -> None:
-    browser_exe = _find_chromium_app_browser()
+    browser_exe = find_chromium_executable()
     if browser_exe:
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
@@ -650,16 +639,45 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                         _, draft = drafts[idx]
                         contact = load_contact_profile(profile_dir)
                     target_url = str(body.get("form_url") or resolve_form_url(draft)).strip()
-                    result = fill_contact_form_in_browser(target_url, draft, contact, _find_chromium_app_browser())
+                    result = fill_contact_form_in_browser(target_url, draft, contact, find_chromium_executable())
                     self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if route == "/api/form/fill-approved":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        contact = load_contact_profile(profile_dir)
+                    approved_forms = [
+                        draft
+                        for _, draft in drafts
+                        if draft.get("approved") and draft.get("status") != "sent" and not str(draft.get("to_email", "")).strip()
+                    ]
+                    if not approved_forms:
+                        raise ValueError("No approved contact-form dealers selected.")
+                    browser_exe = find_chromium_executable()
+                    filled_dealers = []
+                    for form_draft in approved_forms:
+                        target_url = resolve_form_url(form_draft)
+                        if not target_url.startswith("https://"):
+                            continue
+                        res = fill_contact_form_in_browser(target_url, form_draft, contact, browser_exe)
+                        filled_dealers.append(
+                            f"{form_draft.get('dealer_name', 'Dealer')} ({len(res.get('filled_fields', []))} boxes)"
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"message": f"Opened and pre-filled {len(filled_dealers)} form(s): {', '.join(filled_dealers)}."},
+                    )
                     return
 
                 if route == "/api/draft/approve-all":
                     with lock:
                         drafts = load_drafts(drafts_dir)
+                        any_email = any(str(item.get("to_email", "")).strip() and item.get("status") != "sent" for _, item in drafts)
                         updated = []
                         for path, draft in drafts:
-                            if draft.get("status") != "sent" and str(draft.get("to_email", "")).strip():
+                            has_email = bool(str(draft.get("to_email", "")).strip())
+                            if draft.get("status") != "sent" and (has_email or not any_email):
                                 draft["approved"] = True
                                 draft["status"] = "draft"
                                 save_draft(path, draft)

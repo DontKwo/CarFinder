@@ -471,7 +471,6 @@
   function renderAccount() {
     const emailMode = hasEmailRecipients();
     elements.btnToggleSetup.hidden = !emailMode;
-    elements.btnSendApproved.hidden = !emailMode;
 
     if (!emailMode) {
       elements.accountPill.dataset.connected = "true";
@@ -479,7 +478,7 @@
       elements.accountPillText.dataset.changing = "false";
       if (!state.initializedDrawer) {
         elements.setupWrap.dataset.open = "false";
-        elements.contactWrap.dataset.open = String(!(state.contact.first_name && state.contact.email));
+        elements.contactWrap.dataset.open = "true";
         state.initializedDrawer = true;
       }
       return;
@@ -560,7 +559,11 @@
     });
 
     elements.sidebarSummary.textContent = `${approvedCount} approved, ${sentCount} sent, ${reviseCount} AI edits`;
-    elements.btnSendApproved.textContent = `Send Approved (${approvedCount})`;
+    if (hasEmailRecipients()) {
+      elements.btnSendApproved.textContent = `Send Approved (${approvedCount})`;
+    } else {
+      elements.btnSendApproved.textContent = `Fill Approved Forms (${approvedCount})`;
+    }
     elements.btnSendApproved.disabled = approvedCount === 0 || state.busy;
     elements.btnAiReviseClose.hidden = reviseCount === 0;
   }
@@ -608,7 +611,11 @@
     elements.fieldSubject.disabled = isSent;
     elements.fieldBody.disabled = isSent;
     elements.btnApprove.disabled = isSent;
-    elements.btnApprove.textContent = draft.approved ? "Approved (Next)" : "Approve & Next";
+    if (!hasToEmail) {
+      elements.btnApprove.textContent = draft.approved ? "Approved (Re-Fill Form)" : "Approve & Fill Form";
+    } else {
+      elements.btnApprove.textContent = draft.approved ? "Approved (Next)" : "Approve & Next";
+    }
     elements.btnSkip.disabled = isSent;
     elements.btnSaveDraft.disabled = isSent;
     state.dirty = false;
@@ -825,6 +832,29 @@
       toggleContactDrawer(false);
     });
 
+    [elements.inputFirstName, elements.inputLastName, elements.inputContactEmail, elements.inputContactPhone].forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        state.contact.first_name = elements.inputFirstName.value.trim();
+        state.contact.last_name = elements.inputLastName.value.trim();
+        state.contact.email = elements.inputContactEmail.value.trim();
+        state.contact.phone = elements.inputContactPhone.value.trim();
+        const fullName = `${state.contact.first_name} ${state.contact.last_name}`.trim() || "[Your Name]";
+        const signoffBlock = state.contact.phone ? `$1\n${fullName}\n${state.contact.phone}\n` : `$1\n${fullName}\n`;
+        const updatedBody = elements.fieldBody.value.replace(/(Best,|Thank you,)\s*\n[^\n]*(?:\n[^\n]+)?\s*$/, signoffBlock);
+        if (updatedBody !== elements.fieldBody.value) {
+          elements.fieldBody.value = updatedBody;
+          if (state.drafts[state.selectedIndex]) {
+            state.drafts[state.selectedIndex].body = updatedBody;
+          }
+          state.dirty = true;
+        }
+        const currentDraft = state.drafts[state.selectedIndex];
+        if (currentDraft && !(currentDraft.to_email || "").trim() && currentDraft.status !== "sent") {
+          loadAndRenderFormPreview(state.selectedIndex);
+        }
+      });
+    });
+
     elements.contactForm.addEventListener("submit", async function (event) {
       event.preventDefault();
       elements.btnSaveContact.disabled = true;
@@ -855,10 +885,10 @@
       }
     });
 
-    elements.btnFillForm.addEventListener("click", async function () {
+    async function fillCurrentDraftInBrowser() {
       await saveCurrentIfDirty();
       elements.btnFillForm.disabled = true;
-      elements.btnFillForm.textContent = "Filling Form...";
+      elements.btnFillForm.textContent = "Opening & Filling...";
       try {
         const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
         const res = await apiRequest("/api/form/fill", {
@@ -874,7 +904,9 @@
         elements.btnFillForm.disabled = false;
         elements.btnFillForm.textContent = "Fill Contact Form in Browser";
       }
-    });
+    }
+
+    elements.btnFillForm.addEventListener("click", fillCurrentDraftInBrowser);
 
     elements.btnToggleSetup.addEventListener("click", function () {
       toggleSetupDrawer();
@@ -976,9 +1008,15 @@
     });
 
     elements.btnApprove.addEventListener("click", async function () {
+      const current = state.drafts[state.selectedIndex];
+      const isFormOnly = current && !(elements.fieldTo.value || "").trim();
       await saveDraftToServer({ approved: true, status: "draft" });
       pulseConfirm(elements.btnApprove);
-      advanceToNextPending();
+      if (isFormOnly) {
+        await fillCurrentDraftInBrowser();
+      } else {
+        advanceToNextPending();
+      }
     });
 
     elements.btnSkip.addEventListener("click", async function () {
@@ -998,6 +1036,20 @@
 
     elements.btnSendApproved.addEventListener("click", async function () {
       await saveCurrentIfDirty();
+      if (!hasEmailRecipients()) {
+        elements.btnSendApproved.disabled = true;
+        showStatus(elements.globalStatus, "Opening and filling approved contact forms in Chrome...", "info");
+        try {
+          const res = await apiRequest("/api/form/fill-approved", { method: "POST", body: "{}" });
+          pulseConfirm(elements.btnSendApproved);
+          showStatus(elements.globalStatus, res.message, "success");
+        } catch (err) {
+          showStatus(elements.globalStatus, err.message, "error");
+        } finally {
+          renderSidebar();
+        }
+        return;
+      }
       openConfirmModal();
     });
 

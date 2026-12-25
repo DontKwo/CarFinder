@@ -43,25 +43,31 @@ def _compose_dealer_outreach(
     home_state: str,
     home_zip: str,
     signoff: str,
+    include_target: bool = False,
 ) -> tuple[str, str, str]:
     """Compose a single- or multi-vehicle OTD quote email for one dealership."""
     lead = group[0]
     if len(group) == 1:
         subject = f"OTD Quote Request: {lead['label']} (VIN {lead['vin'] or lead['stock_number']})"
         target_price = lead["negotiation"]["target_selling_price_usd"]
+        selling_line = (
+            f"1. Best selling price before rebates (fair market target around ${target_price:,.0f} before incentives)\n"
+            if include_target
+            else "1. Best selling price before rebates\n"
+        )
         body = (
             f"Hello {lead['dealer_name']} Internet Sales Team,\n\n"
             f"I am interested in your {lead['label']} "
             f"(VIN: {lead['vin'] or 'N/A'}, Stock #: {lead['stock_number'] or 'N/A'}) "
             f"listed at {lead['url']}.\n\n"
-            f"I am located in {home_city}, {home_state} {home_zip} and am comparing itemized Out-The-Door (OTD) "
-            f"quotes from several dealers this week. Could you please send a written OTD breakdown including:\n"
-            f"1. Selling price before rebates (I am targeting ${target_price:,.0f} before incentives)\n"
+            f"I am located in {home_city}, {home_state} {home_zip} and am comparing upfront itemized Out-The-Door (OTD) "
+            f"quotes from several dealers this week. Could you please send your best written OTD breakdown including:\n"
+            f"{selling_line}"
             f"2. Applicable manufacturer rebates or promotional APR offers\n"
             f"3. Dealer documentation fee\n"
             f"4. Any dealer-installed accessories or add-ons (please confirm $0 if optional)\n"
             f"5. Exact sales tax and title/registration fees for ZIP {home_zip}\n\n"
-            f"If the numbers line up, I am ready to move forward quickly.\n\n"
+            f"If the total OTD numbers look right, I am ready to move forward quickly.\n\n"
             f"{signoff}"
         )
         return subject, body, lead["label"]
@@ -70,28 +76,29 @@ def _compose_dealer_outreach(
     subject = f"OTD Quote Request: {len(group)} Vehicles ({', '.join(identifiers)})"
     vehicle_lines: list[str] = []
     for idx, item in enumerate(group, start=1):
-        target_price = item["negotiation"]["target_selling_price_usd"]
         vehicle_lines.extend(
             [
                 f"{idx}. {item['label']} (VIN: {item['vin'] or 'N/A'}, Stock #: {item['stock_number'] or 'N/A'})",
                 f"   Listing: {item['url']}",
-                f"   Target selling price before incentives: ${target_price:,.0f}",
             ]
         )
+        if include_target:
+            target_price = item["negotiation"]["target_selling_price_usd"]
+            vehicle_lines.append(f"   Fair market target before incentives: ${target_price:,.0f}")
     vehicles_block = "\n".join(vehicle_lines)
     body = (
         f"Hello {lead['dealer_name']} Internet Sales Team,\n\n"
-        f"I am interested in {len(group)} vehicles in your inventory and would like itemized "
+        f"I am interested in {len(group)} vehicles in your inventory and would like your best upfront itemized "
         f"Out-The-Door (OTD) quotes on each one:\n\n"
         f"{vehicles_block}\n\n"
-        f"I am located in {home_city}, {home_state} {home_zip} and am comparing itemized OTD quotes "
+        f"I am located in {home_city}, {home_state} {home_zip} and am comparing written OTD quotes across dealers "
         f"this week. For each vehicle listed above, could you please send a written OTD breakdown including:\n"
-        f"1. Selling price before rebates\n"
+        f"1. Best selling price before rebates\n"
         f"2. Applicable manufacturer rebates or promotional APR offers (by VIN)\n"
         f"3. Dealer documentation fee\n"
         f"4. Any dealer-installed accessories or add-ons (please confirm $0 if optional)\n"
         f"5. Exact sales tax and title/registration fees for ZIP {home_zip}\n\n"
-        f"If the numbers line up on any of these vehicles, I am ready to move forward quickly.\n\n"
+        f"If the total OTD numbers look right on one of these vehicles, I am ready to move forward quickly.\n\n"
         f"{signoff}"
     )
     summary_label = f"{len(group)} vehicles: {lead['label']} + {len(group) - 1} more"
@@ -110,13 +117,15 @@ def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_d
         if old_file.suffix in (".json", ".txt", ".eml"):
             old_file.unlink()
     buyer = inp["preferences"].get("buyer", {})
+    outreach_cfg = inp["preferences"].get("outreach", {})
+    include_target = bool(outreach_cfg.get("include_target_in_first_email", False))
     home_city = buyer.get("home_city", "my city")
     home_state = buyer.get("home_state", "WA")
     home_zip = buyer.get("home_zip", "")
     buyer_name = str(buyer.get("buyer_name", "")).strip() or "[Your Name]"
     include_phone = bool(buyer.get("include_phone", True))
     buyer_phone = str(buyer.get("buyer_phone", "")).strip() if include_phone else ""
-    signoff_lines = ["Thank you,", buyer_name]
+    signoff_lines = ["Best,", buyer_name]
     if buyer_phone:
         signoff_lines.append(buyer_phone)
     signoff = "\n".join(signoff_lines) + "\n"
@@ -135,7 +144,14 @@ def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_d
             subject = payload["subject"]
             body = payload["body"]
         else:
-            subject, body, vehicle_label = _compose_dealer_outreach(group, home_city, home_state, home_zip, signoff)
+            subject, body, vehicle_label = _compose_dealer_outreach(
+                group,
+                home_city,
+                home_state,
+                home_zip,
+                signoff,
+                include_target=include_target,
+            )
             dealer_email = next((str(x.get("dealer_email", "")).strip() for x in group if str(x.get("dealer_email", "")).strip()), "")
             contact_url = next((str(x.get("dealer_contact_url", "")).strip() for x in group if str(x.get("dealer_contact_url", "")).strip()), "")
             payload = {

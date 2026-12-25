@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from carkit.inputs import load_profile, resolved_inputs
 from carkit.model import score_listings
+from carkit.negotiation import compute_negotiation_targets
 from carkit.report import write_outreach_drafts
 from scripts.form_helper import parse_html_form_fields
 from scripts.mail_manager import (
@@ -105,8 +106,11 @@ class ScriptTests(unittest.TestCase):
             self.assertEqual(count, 1)
             draft = load_drafts(drafts_dir)[0][1]
             self.assertIn("Alex Buyer", draft["body"])
+            self.assertIn("Best,", draft["body"])
             self.assertNotIn("555-0100", draft["body"])
             self.assertNotIn("[Your Phone]", draft["body"])
+            neg = compute_negotiation_targets(42450.0, 41423.0, 0.0, 30, 0.04, 0.015, 25.0)
+            self.assertEqual(neg["target_selling_price_usd"] % 500, 0)
 
     def test_review_mini_gui_server_state_edit_approve_and_finish(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -290,7 +294,7 @@ class ScriptTests(unittest.TestCase):
                     "dealer_contact_url": "https://dealer.example.com/contact",
                     "to_email": "",
                     "subject": "OTD Request",
-                    "body": "Hello,\nPlease quote VIN123.\nThank you,\nInitial User\nZIP 98029\n",
+                    "body": "Hello,\nPlease quote VIN123.\nBest,\nInitial User\nZIP 98029\n",
                     "buyer_name": "Initial User",
                     "buyer_zip": "98029",
                     "approved": False,
@@ -324,7 +328,12 @@ class ScriptTests(unittest.TestCase):
                 with urllib.request.urlopen(req1, timeout=5) as resp1:
                     payload1 = json.loads(resp1.read().decode("utf-8"))
                 self.assertEqual(payload1["contact"]["first_name"], "Sam")
-                self.assertIn("Sam Kim", payload1["drafts"][0]["body"])
+                self.assertIn("Best,\nSam Kim", payload1["drafts"][0]["body"])
+
+                approve_req = urllib.request.Request(f"{base}/api/draft/approve-all", data=b"{}", method="POST")
+                with urllib.request.urlopen(approve_req, timeout=5) as resp_app:
+                    app_payload = json.loads(resp_app.read().decode("utf-8"))
+                self.assertTrue(app_payload["drafts"][0]["approved"])
 
                 sample_form = '<html><body><form><input name="Email"><textarea name="Comments"></textarea></form></body></html>'
                 with patch("scripts.form_helper._fetch_html_cached", return_value=sample_form):

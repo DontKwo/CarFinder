@@ -13,6 +13,13 @@ def compute_travel_cost(
     return round(roundtrip_miles * cost_per_mile + roundtrip_hours * value_of_time_usd_hr, 2)
 
 
+def _round_market_step(value: float, step: float = 500.0) -> float:
+    """Round negotiation figures cleanly to the nearest market increment so offers look natural."""
+    if value <= 0.0:
+        return 0.0
+    return float(round(value / step) * step)
+
+
 def compute_negotiation_targets(
     msrp_usd: float,
     asking_price_usd: float,
@@ -23,15 +30,17 @@ def compute_negotiation_targets(
     travel_cost_usd: float,
     is_used: bool = False,
 ) -> dict[str, float]:
-    """Derive target offer, aggressive opener, walk-away price, and leverage score."""
+    """Derive fair rounded target offer, counter opener, walk-away price, and leverage score."""
     anchor = asking_price_usd if is_used or msrp_usd <= 0.0 else msrp_usd
     dom_factor = 1.0 if days_on_market >= 45 else (0.5 if days_on_market >= 21 else 0.0)
     target_pct = max(0.0, base_discount_pct + dom_factor * dom_bonus_pct)
     aggressive_pct = target_pct + 0.02
 
-    target_price = min(asking_price_usd, anchor * (1.0 - target_pct))
-    aggressive_price = min(target_price, anchor * (1.0 - aggressive_pct))
-    walk_away_price = asking_price_usd - max(0.0, addons_usd) * 0.5
+    raw_target = min(asking_price_usd, anchor * (1.0 - target_pct))
+    target_price = min(asking_price_usd, _round_market_step(raw_target, 500.0))
+    raw_aggressive = min(target_price, anchor * (1.0 - aggressive_pct))
+    aggressive_price = min(target_price, _round_market_step(raw_aggressive, 500.0))
+    walk_away_price = min(asking_price_usd, _round_market_step(asking_price_usd - max(0.0, addons_usd) * 0.5, 500.0))
     savings_vs_ask = max(0.0, (asking_price_usd + addons_usd) - target_price)
     leverage_score = min(10.0, round((target_pct * 100.0) + (2.0 if addons_usd > 0 else 0.0), 2))
     return {

@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -238,6 +239,293 @@ def resolve_form_url(draft: dict[str, Any]) -> str:
     return str(draft.get("dealer_contact_url") or draft.get("listing_url") or "").strip()
 
 
+def _build_role_rows_from_raw(
+    raw_fields: list[dict[str, Any]],
+    draft: dict[str, Any],
+    contact: dict[str, str],
+) -> list[dict[str, Any]]:
+    preview_rows: list[dict[str, Any]] = []
+    seen_roles: set[str] = set()
+    for field in raw_fields:
+        if _is_honeypot_or_ignored(field):
+            continue
+        label_text = str(field.get("label", "")).strip()
+        role, friendly = _map_field_role(field, label_text)
+        if role == "other" and not field.get("required"):
+            continue
+        if role in seen_roles and role != "other":
+            continue
+        seen_roles.add(role)
+        preview_rows.append(
+            {
+                "role": role,
+                "label": friendly,
+                "name": field.get("name") or field.get("id") or role,
+                "value": _value_for_role(role, draft, contact),
+                "required": bool(field.get("required")),
+            }
+        )
+    return preview_rows
+
+
+class _CdpConnection:
+    """Minimal raw RFC 6455 WebSocket client for Chromium DevTools Protocol."""
+
+    def __init__(self, ws_url: str) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self.sock = socket.create_connection((host, port), timeout=10)
+        self.sock.sendall(req)
+        resp_buf = b""
+        while b"\r\n\r\n" not in resp_buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WebSocket handshake closed unexpectedly.")
+            resp_buf += chunk
+        accept_expected = base64.b64encode(
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if accept_expected not in resp_buf.decode("latin1", "ignore"):
+            raise RuntimeError("Browser WebSocket upgrade was rejected.")
+        self._seq = 0
+
+    def close(self) -> None:
+        self.sock.close()
+
+    def _recv_exact(self, size: int) -> bytes:
+        out = bytearray()
+        while len(out) < size:
+            part = self.sock.recv(size - len(out))
+            if not part:
+                raise RuntimeError("WebSocket closed while reading response.")
+            out.extend(part)
+        return bytes(out)
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        self._seq += 1
+        call_id = self._seq
+        payload = json.dumps({"id": call_id, "method": method, "params": params or {}}).encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(length.to_bytes(2, "big"))
+        else:
+            header.append(0x80 | 127)
+            header.extend(length.to_bytes(8, "big"))
+        header.extend(mask)
+        masked = bytes(byte ^ mask[idx % 4] for idx, byte in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+        while True:
+            b1, b2 = self._recv_exact(2)
+            plen = b2 & 0x7F
+            if plen == 126:
+                plen = int.from_bytes(self._recv_exact(2), "big")
+            elif plen == 127:
+                plen = int.from_bytes(self._recv_exact(8), "big")
+            if b2 & 0x80:
+                rmask = self._recv_exact(4)
+                frame = bytes(byte ^ rmask[idx % 4] for idx, byte in enumerate(self._recv_exact(plen)))
+            else:
+                frame = self._recv_exact(plen)
+            if (b1 & 0x0F) == 0x8:
+                raise RuntimeError("Browser closed debugging socket.")
+            msg = json.loads(frame.decode("utf-8"))
+            if msg.get("id") == call_id:
+                return msg.get("result")
+
+    def eval(self, expr: str) -> Any:
+        result = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True})
+        return (result or {}).get("result", {}).get("value")
+
+    def click_point(self, x_pos: int, y_pos: int) -> None:
+        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x_pos, "y": y_pos})
+        self.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x_pos, "y": y_pos, "button": "left", "clickCount": 1},
+        )
+        self.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x_pos, "y": y_pos, "button": "left", "clickCount": 1},
+        )
+
+
+def _reveal_dealer_form_modals(cdp: _CdpConnection) -> None:
+    """Click progressive CTA and department modal buttons so hidden contact inputs render visibly."""
+    for regex_src in (
+        "^(send us a message|confirm availability|check availability|get quote|get e-?price|message us|email us)$",
+        "^(sales|internet sales|new car sales)$",
+    ):
+        probe = cdp.eval(_collect_inputs_script())
+        if isinstance(probe, dict) and probe.get("hasFormInputs"):
+            return
+        coords = cdp.eval(f"""(() => {{
+  const rx = new RegExp({json.dumps(regex_src)}, "i");
+  const candidates = Array.from(document.querySelectorAll("a, button"));
+  const target = candidates.find(el => {{
+    const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
+    const rect = el.getBoundingClientRect();
+    return rect.width > 12 && rect.height > 12 && rx.test(text);
+  }});
+  if (!target) return null;
+  target.scrollIntoView({{ block: "center" }});
+  const box = target.getBoundingClientRect();
+  return {{ x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) }};
+}})()""")
+        if isinstance(coords, dict) and coords.get("x") and coords.get("y"):
+            cdp.click_point(int(coords["x"]), int(coords["y"]))
+            time.sleep(1.5)
+
+
+def _collect_inputs_script() -> str:
+    return f"""(() => {{
+  const honeypots = {json.dumps(list(HONEYPOT_TOKENS))};
+  const out = [];
+  const walk = (root) => {{
+    for (const el of root.querySelectorAll("input, textarea, select")) {{
+      const ftype = (el.type || (el.tagName === "TEXTAREA" ? "textarea" : el.tagName === "SELECT" ? "select" : "text")).toLowerCase();
+      if (["hidden", "submit", "button", "reset", "image", "file"].includes(ftype)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) continue;
+      const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}}`.toLowerCase();
+      if (honeypots.some(tok => hay.includes(tok)) || hay.includes("friend")) continue;
+      let labelText = "";
+      if (el.id) {{
+        const lbl = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`) || document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
+        if (lbl) labelText = (lbl.textContent || "").trim();
+      }}
+      out.push({{
+        tag: el.tagName.toLowerCase(),
+        type: ftype,
+        name: el.name || "",
+        id: el.id || "",
+        placeholder: el.placeholder || "",
+        aria_label: el.getAttribute("aria-label") || "",
+        label: labelText,
+        required: Boolean(el.required || (el.placeholder || "").includes("*")),
+      }});
+    }}
+    for (const host of root.querySelectorAll("*")) {{
+      if (host.shadowRoot) walk(host.shadowRoot);
+    }}
+    for (const frame of root.querySelectorAll("iframe")) {{
+      try {{
+        if (frame.contentDocument) walk(frame.contentDocument);
+      }} catch (_err) {{
+        /* Cross-origin frame skipped intentionally */
+      }}
+    }}
+  }};
+  walk(document);
+  const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
+  const hasFormInputs = out.some(item => {{
+    const text = `${{item.name}} ${{item.id}} ${{item.placeholder}} ${{item.aria_label}} ${{item.label}}`.toLowerCase();
+    return item.type === "email" || item.tag === "textarea" || text.includes("first") || text.includes("comment") || text.includes("message");
+  }});
+  return {{ fields: out, hasCaptcha, hasFormInputs }};
+}})()"""
+
+
+def find_chromium_executable() -> str | None:
+    """Locate Chrome, Edge, or Chromium executable across Windows and POSIX hosts."""
+    if sys.platform == "win32":
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            root = os.environ.get(env_key, "")
+            if not root:
+                continue
+            for rel in (
+                "Google\\Chrome\\Application\\chrome.exe",
+                "Microsoft\\Edge\\Application\\msedge.exe",
+            ):
+                candidate = Path(root) / rel
+                if candidate.exists():
+                    return str(candidate)
+    return shutil.which("msedge") or shutil.which("google-chrome") or shutil.which("chromium")
+
+
+@lru_cache(maxsize=64)
+def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, Any], ...], bool]:
+    """Use headless Chromium briefly to detect JS/modal-rendered contact form fields."""
+    browser_exe = find_chromium_executable()
+    if not browser_exe or not target_url.startswith("https://"):
+        return (), False
+    port = _reserve_free_port()
+    prof_dir = Path(tempfile.mkdtemp(prefix="carfinder_probe_"))
+    proc = subprocess.Popen(
+        [
+            browser_exe,
+            "--headless=new",
+            "--window-size=1280,900",
+            "--remote-allow-origins=*",
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={prof_dir}",
+            "--no-first-run",
+            target_url,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    )
+    ws_url = ""
+    try:
+        for _ in range(25):
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                conn.request("GET", "/json")
+                res = conn.getresponse()
+                if res.status == 200:
+                    tabs = json.loads(res.read().decode("utf-8"))
+                    page_tab = next((t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
+                    if page_tab:
+                        ws_url = str(page_tab["webSocketDebuggerUrl"])
+                        break
+            except (OSError, http.client.HTTPException, ValueError):
+                ws_url = ""
+            time.sleep(0.2)
+        if not ws_url:
+            return (), False
+        cdp = _CdpConnection(ws_url)
+        try:
+            cta_probe = (
+                "Boolean(Array.from(document.querySelectorAll('a,button')).find(el => "
+                "/^(send us a message|confirm availability|check availability|get quote|get e-?price|message us|email us)$/i"
+                ".test((el.textContent||'').replace(/\\s+/g,' ').trim()) && el.getBoundingClientRect().width > 12))"
+            )
+            for _ in range(20):
+                probe = cdp.eval(_collect_inputs_script())
+                if isinstance(probe, dict) and probe.get("hasFormInputs"):
+                    break
+                if cdp.eval(cta_probe):
+                    break
+                time.sleep(0.25)
+            _reveal_dealer_form_modals(cdp)
+            final_probe = cdp.eval(_collect_inputs_script())
+            if isinstance(final_probe, dict) and final_probe.get("fields"):
+                frozen = tuple(tuple(sorted(field.items())) for field in final_probe["fields"])
+                return frozen, bool(final_probe.get("hasCaptcha", False))
+        finally:
+            cdp.close()
+    except (OSError, RuntimeError, ValueError):
+        return (), False
+    finally:
+        proc.kill()
+    return (), False
+
+
 def inspect_contact_form(draft: dict[str, Any], contact: dict[str, str]) -> dict[str, Any]:
     """Fetch and inspect a dealer's contact form, returning mapped box-by-box preview data."""
     target_url = resolve_form_url(draft)
@@ -262,6 +550,24 @@ def inspect_contact_form(draft: dict[str, Any], contact: dict[str, str]) -> dict
             parsed = parse_html_form_fields(sub_html, parsed["form_url"], draft, contact)
         except (OSError, urllib.error.URLError):
             return parsed
+    if parsed["status"] == "dynamic_form":
+        frozen_fields, dyn_captcha = _probe_dynamic_form_via_browser(parsed["form_url"])
+        if frozen_fields:
+            raw_fields = [dict(pairs) for pairs in frozen_fields]
+            rows = _build_role_rows_from_raw(raw_fields, draft, contact)
+            if rows:
+                return {
+                    "status": "form_detected",
+                    "badge": f"Form Detected ({len(rows)} boxes)",
+                    "form_url": parsed["form_url"],
+                    "has_captcha": bool(parsed["has_captcha"] or dyn_captcha),
+                    "note": (
+                        "Human verification check detected: browser auto-fill will populate these boxes and pause for you to confirm."
+                        if (parsed["has_captcha"] or dyn_captcha)
+                        else "Detected live boxes on the dealer form. Click Fill Contact Form in Browser to open and populate them automatically."
+                    ),
+                    "fields": rows,
+                }
     return parsed
 
 
@@ -273,82 +579,11 @@ def _reserve_free_port() -> int:
 
 def _ws_connect_and_eval(ws_url: str, js_expr: str) -> Any:
     """Send one CDP Runtime.evaluate message over raw RFC 6455 WebSocket without third-party libs."""
-    parsed = urllib.parse.urlparse(ws_url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 80
-    path = parsed.path or "/"
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
-    req = (
-        f"GET {path} HTTP/1.1\r\n"
-        f"Host: {host}:{port}\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n"
-    ).encode("ascii")
-
-    with socket.create_connection((host, port), timeout=10) as sock:
-        sock.sendall(req)
-        resp_buf = b""
-        while b"\r\n\r\n" not in resp_buf:
-            chunk = sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("WebSocket handshake closed unexpectedly.")
-            resp_buf += chunk
-        accept_expected = base64.b64encode(
-            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
-        ).decode("ascii")
-        if accept_expected not in resp_buf.decode("latin1", "ignore"):
-            raise RuntimeError("Browser WebSocket upgrade was rejected.")
-
-        payload = json.dumps(
-            {
-                "id": 1,
-                "method": "Runtime.evaluate",
-                "params": {"expression": js_expr, "returnByValue": True},
-            }
-        ).encode("utf-8")
-        mask = os.urandom(4)
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(length.to_bytes(2, "big"))
-        else:
-            header.append(0x80 | 127)
-            header.extend(length.to_bytes(8, "big"))
-        header.extend(mask)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        sock.sendall(bytes(header) + masked)
-
-        def _recv_exact(n: int) -> bytes:
-            out = bytearray()
-            while len(out) < n:
-                part = sock.recv(n - len(out))
-                if not part:
-                    raise RuntimeError("WebSocket closed while reading response.")
-                out.extend(part)
-            return bytes(out)
-
-        while True:
-            b1, b2 = _recv_exact(2)
-            plen = b2 & 0x7F
-            if plen == 126:
-                plen = int.from_bytes(_recv_exact(2), "big")
-            elif plen == 127:
-                plen = int.from_bytes(_recv_exact(8), "big")
-            if b2 & 0x80:
-                rmask = _recv_exact(4)
-                frame = bytes(b ^ rmask[i % 4] for i, b in enumerate(_recv_exact(plen)))
-            else:
-                frame = _recv_exact(plen)
-            if (b1 & 0x0F) == 0x8:
-                raise RuntimeError("Browser closed debugging socket.")
-            msg = json.loads(frame.decode("utf-8"))
-            if msg.get("id") == 1:
-                return msg.get("result", {}).get("result", {}).get("value")
+    cdp = _CdpConnection(ws_url)
+    try:
+        return cdp.eval(js_expr)
+    finally:
+        cdp.close()
 
 
 def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str]) -> str:
@@ -370,29 +605,49 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
 (() => {{
   window.focus();
   const cfg = {data_json};
-  const inputs = Array.from(document.querySelectorAll("input, textarea"));
+  const inputs = [];
+  const collectRoots = (root) => {{
+    for (const el of root.querySelectorAll("input, textarea")) inputs.push({{ el, root }});
+    for (const host of root.querySelectorAll("*")) {{
+      if (host.shadowRoot) collectRoots(host.shadowRoot);
+    }}
+    for (const frame of root.querySelectorAll("iframe")) {{
+      try {{
+        if (frame.contentDocument) collectRoots(frame.contentDocument);
+      }} catch (_err) {{
+        /* Ignore cross-origin frame */
+      }}
+    }}
+  }};
+  collectRoots(document);
+
   const filled = [];
   const hasCaptcha = Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .cf-turnstile"));
   const setNative = (el, val) => {{
+    el.focus();
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc && desc.set) desc.set.call(el, val);
     else el.value = val;
     el.dispatchEvent(new Event("input", {{ bubbles: true }}));
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("blur", {{ bubbles: true }}));
   }};
-  for (const el of inputs) {{
-    const type = (el.type || "").toLowerCase();
-    if (["hidden", "submit", "button", "reset", "image", "file", "checkbox", "radio"].includes(type)) continue;
+
+  for (const pair of inputs) {{
+    const el = pair.el;
+    const root = pair.root;
+    const ftype = (el.type || "").toLowerCase();
+    if (["hidden", "submit", "button", "reset", "image", "file", "checkbox", "radio"].includes(ftype)) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 4 || rect.height < 4) continue;
     let lbl = "";
     if (el.id) {{
-      const l = document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
+      const l = root.querySelector(`label[for="${{CSS.escape(el.id)}}"]`) || document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
       if (l) lbl = l.textContent || "";
     }}
     const hay = `${{el.name || ""}} ${{el.id || ""}} ${{el.placeholder || ""}} ${{el.getAttribute("aria-label") || ""}} ${{lbl}}`.toLowerCase();
-    if (cfg.honeypots.some(h => hay.includes(h)) || hay.includes("friend")) continue;
+    if (cfg.honeypots.some(tok => hay.includes(tok)) || hay.includes("friend") || hay.includes("search")) continue;
     let val = "";
     let role = "";
     if (el.tagName === "TEXTAREA" || /comment|message|question|note|inquiry/.test(hay)) {{
@@ -403,9 +658,9 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
       val = cfg.last_name; role = "Last Name";
     }} else if (/full name|your name|contact name|customer name|\\bname\\b/.test(hay) && !hay.includes("user")) {{
       val = cfg.full_name; role = "Full Name";
-    }} else if (type === "email" || hay.includes("email")) {{
+    }} else if (ftype === "email" || hay.includes("email")) {{
       val = cfg.email; role = "Email";
-    }} else if (type === "tel" || /phone|mobile|cell/.test(hay)) {{
+    }} else if (ftype === "tel" || /phone|mobile|cell/.test(hay)) {{
       val = cfg.phone; role = "Phone";
     }} else if (/zip|postal/.test(hay)) {{
       val = cfg.zip; role = "ZIP Code";
@@ -471,6 +726,8 @@ def fill_contact_form_in_browser(
         subprocess.Popen(
             [
                 browser_exe,
+                "--window-size=1280,900",
+                "--remote-allow-origins=*",
                 f"--remote-debugging-port={debug_port}",
                 f"--user-data-dir={prof_dir}",
                 "--no-first-run",
@@ -480,7 +737,7 @@ def fill_contact_form_in_browser(
             **kwargs,
         )
 
-        for _ in range(25):
+        for _ in range(30):
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", debug_port, timeout=1.5)
                 conn.request("GET", "/json")
@@ -504,17 +761,24 @@ def fill_contact_form_in_browser(
             "message": "Opened contact page in your browser (ready for manual review or paste).",
         }
 
+    cdp = _CdpConnection(ws_url)
     script = _build_browser_autofill_script(draft, contact)
     result: dict[str, Any] | None = None
-    for _ in range(25):
-        try:
-            probe = _ws_connect_and_eval(ws_url, script)
-            if isinstance(probe, dict) and probe.get("filled"):
-                result = probe
-                break
-        except (OSError, RuntimeError, ValueError):
-            result = None
-        time.sleep(0.3)
+    try:
+        cdp.call("Page.bringToFront")
+        for step in range(25):
+            try:
+                if step in (3, 7, 11, 15):
+                    _reveal_dealer_form_modals(cdp)
+                probe = cdp.eval(script)
+                if isinstance(probe, dict) and probe.get("filled"):
+                    result = probe
+                    break
+            except (OSError, RuntimeError, ValueError):
+                result = None
+            time.sleep(0.35)
+    finally:
+        cdp.close()
 
     filled_fields = result.get("filled", []) if result else []
     has_captcha = bool(result.get("hasCaptcha", False)) if result else False
