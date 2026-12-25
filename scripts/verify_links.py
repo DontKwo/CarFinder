@@ -17,6 +17,7 @@ SOFT_DEAD_PATTERNS = (
     "page not found",
     "we couldn't find that vehicle",
     "listing has expired",
+    "vehiclestatus=unavailable",
 )
 
 
@@ -27,21 +28,26 @@ def is_soft_dead(body_text: str) -> bool:
 
 
 def check_url(url: str, timeout: float = 15.0) -> tuple[int, bool, str]:
-    """Fetch URL and return (http_status, is_sold_or_dead, final_url)."""
+    """Fetch URL with one transient retry and return (http_status, is_sold_or_dead, final_url)."""
     if not url or not url.startswith(("http://", "https://")):
         return 0, True, url
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = int(resp.status)
-            final_url = resp.geturl()
-            body = resp.read(250_000).decode("utf-8", errors="replace")
-            is_dead = status != 200 or is_soft_dead(body)
-            return status, is_dead, final_url
-    except urllib.error.HTTPError as exc:
-        return int(exc.code), True, url
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return 0, True, url
+    for attempt in range(2):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = int(resp.status)
+                final_url = resp.geturl()
+                body = resp.read(250_000).decode("utf-8", errors="replace")
+                is_dead = status != 200 or is_soft_dead(body) or is_soft_dead(final_url)
+                effective_status = 410 if (is_dead and status == 200) else status
+                return effective_status, is_dead, final_url
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), True, url
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            if attempt == 0:
+                continue
+            return 0, True, url
+    return 0, True, url
 
 
 def _update_toml_statuses(toml_path: Path, updates: dict[str, tuple[int, bool]]) -> None:
@@ -58,6 +64,8 @@ def _update_toml_statuses(toml_path: Path, updates: dict[str, tuple[int, bool]])
                 block = block.rstrip() + f"\nurl_status = {status}\n"
             if re.search(r"^sold\s*=", block, re.MULTILINE):
                 block = re.sub(r"^sold\s*=\s*(?:true|false)", f"sold = {'true' if sold else 'false'}", block, flags=re.MULTILINE)
+            elif sold:
+                block = block.rstrip() + "\nsold = true\n"
         new_blocks.append(block)
     toml_path.write_text("".join(new_blocks), encoding="utf-8")
 

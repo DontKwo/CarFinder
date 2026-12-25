@@ -509,6 +509,32 @@ button:disabled {
   font-weight: 600;
 }
 
+.reply-card {
+  background-color: var(--ui-bg);
+  border: var(--ui-border-w) solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  padding: var(--sp-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.reply-snippet {
+  margin: var(--sp-0);
+  padding: var(--sp-2) var(--sp-3);
+  background-color: var(--ui-surface);
+  border: var(--ui-border-w) solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 12rem;
+  overflow-y: auto;
+  user-select: text;
+}
+
 .mapping-dialog {
   width: min(44rem, 94vw);
   max-height: 88vh;

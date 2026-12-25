@@ -287,6 +287,103 @@ def _apply_composite_scores(kept: list[dict[str, Any]], prefs: dict[str, Any]) -
         item["rank"] = idx
 
 
+def _build_coverage_summary(
+    inp: dict[str, Any],
+    kept: list[dict[str, Any]],
+    pruned: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize total dealers visited, radius covered, and vehicles scanned vs discarded."""
+    prefs = inp.get("preferences", {})
+    buyer = prefs.get("buyer", {})
+    search_log = inp.get("search_log", {}) or {}
+    summary_cfg = search_log.get("summary", {}) if isinstance(search_log, dict) else {}
+    logged_dealers = search_log.get("dealers", []) if isinstance(search_log, dict) else []
+
+    by_dealer_counts: dict[str, dict[str, int]] = {}
+    for item in kept:
+        name = str(item.get("dealer_name", "Unknown Dealer")).strip()
+        row = by_dealer_counts.setdefault(name, {"kept": 0, "pruned": 0})
+        row["kept"] += 1
+    for item in pruned:
+        name = str(item.get("dealer_name", "Unknown Dealer")).strip()
+        row = by_dealer_counts.setdefault(name, {"kept": 0, "pruned": 0})
+        row["pruned"] += 1
+
+    dealer_rows: list[dict[str, Any]] = []
+    if logged_dealers:
+        for entry in logged_dealers:
+            dname = str(entry.get("dealer_name", "")).strip()
+            counts = by_dealer_counts.get(dname, {"kept": 0, "pruned": 0})
+            scanned = max(
+                int(entry.get("vehicles_scanned", 0)),
+                counts["kept"] + counts["pruned"],
+            )
+            matched = int(entry.get("vehicles_matching", counts["kept"] + counts["pruned"]))
+            discarded = max(0, scanned - counts["kept"])
+            dealer_rows.append(
+                {
+                    "dealer_name": dname,
+                    "brand": str(entry.get("brand", "")),
+                    "city": str(entry.get("city", "")),
+                    "state": str(entry.get("state", "")),
+                    "distance_miles": float(entry.get("distance_miles", 0.0)),
+                    "drive_hours": float(entry.get("drive_hours", 0.0)),
+                    "inventory_url": str(entry.get("inventory_url", "")),
+                    "vehicles_scanned": scanned,
+                    "vehicles_matching": matched,
+                    "vehicles_kept": counts["kept"],
+                    "vehicles_discarded": discarded,
+                    "discard_reasons": str(entry.get("discard_reasons", "")),
+                    "contact_method": str(entry.get("contact_method", "")),
+                    "notes": str(entry.get("notes", "")),
+                }
+            )
+    else:
+        seen: dict[str, dict[str, Any]] = {}
+        for item in [*kept, *pruned]:
+            dname = str(item.get("dealer_name", "Unknown Dealer")).strip()
+            if dname not in seen:
+                counts = by_dealer_counts.get(dname, {"kept": 0, "pruned": 0})
+                seen[dname] = {
+                    "dealer_name": dname,
+                    "brand": "",
+                    "city": str(item.get("dealer_city", "")),
+                    "state": str(item.get("dealer_state", "")),
+                    "distance_miles": float(item.get("distance_miles", 0.0)),
+                    "drive_hours": float(item.get("drive_hours", 0.0)),
+                    "inventory_url": str(item.get("dealer_contact_url", "") or item.get("url", "")),
+                    "vehicles_scanned": counts["kept"] + counts["pruned"],
+                    "vehicles_matching": counts["kept"] + counts["pruned"],
+                    "vehicles_kept": counts["kept"],
+                    "vehicles_discarded": counts["pruned"],
+                    "discard_reasons": "",
+                    "contact_method": "",
+                    "notes": "",
+                }
+        dealer_rows = list(seen.values())
+
+    total_scanned = max(sum(int(r["vehicles_scanned"]) for r in dealer_rows), len(kept) + len(pruned))
+    reason_counts: dict[str, int] = {}
+    for p_item in pruned:
+        for reason in p_item.get("reasons", []):
+            key = str(reason).split(":", 1)[0]
+            reason_counts[key] = reason_counts.get(key, 0) + 1
+
+    return {
+        "radius_miles": float(summary_cfg.get("radius_miles", buyer.get("max_drive_miles", 0.0))),
+        "radius_hours": float(summary_cfg.get("radius_hours", buyer.get("max_drive_hours", 0.0))),
+        "region_covered": str(summary_cfg.get("region_covered", "")),
+        "last_checked": str(summary_cfg.get("last_checked", "")),
+        "dealers_checked": len(dealer_rows),
+        "total_vehicles_scanned": total_scanned,
+        "matching_listed": len(kept) + len(pruned),
+        "eligible_kept": len(kept),
+        "discarded_total": max(0, total_scanned - len(kept)),
+        "pruned_reasons": reason_counts,
+        "dealer_rows": dealer_rows,
+    }
+
+
 def score_listings(inp: dict[str, Any], require_verified_urls: bool = False) -> dict[str, Any]:
     """Prune ineligible listings and rank surviving candidates."""
     trims = _trim_map(inp.get("trims", []))
@@ -334,4 +431,5 @@ def score_listings(inp: dict[str, Any], require_verified_urls: bool = False) -> 
         "pruned_count": len(pruned),
         "kept": kept,
         "pruned": pruned,
+        "coverage": _build_coverage_summary(inp, kept, pruned),
     }

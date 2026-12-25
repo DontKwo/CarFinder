@@ -48,6 +48,13 @@ Verified live vehicles (`[[listings]]` array of tables).
 
 Dealer email responses (`[[quotes]]`) overriding `listings.toml` asking prices with hard OTD numbers (`listing_id`, `quoted_selling_price_usd`, `quoted_otd_usd`, `rebates_included_usd`, `addons_usd`, `doc_fee_usd`, `valid_until`, `notes`, `retrieved`).
 
+## 6. `search_log.toml` (optional, recommended)
+
+Search coverage and vehicle-funnel audit log verifying which dealerships within the search radius were checked and why non-matching inventory was discarded.
+
+- `[summary]`: `radius_miles`, `radius_hours`, `region_covered`, `last_checked`, `all_regional_brands_checked` (bool)
+- `[[dealers]]`: `dealer_name`, `brand`, `city`, `state`, `distance_miles`, `drive_hours`, `inventory_url`, `vehicles_scanned`, `vehicles_matching`, `vehicles_discarded`, `discard_reasons`, `contact_method`, `notes`
+
 ## Related Documentation
 
 - [Project Overview](../README.md)

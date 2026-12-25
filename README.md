@@ -14,7 +14,7 @@ Evidence-based vehicle search, verification, and Out-The-Door (OTD) deal analyze
 | Path | Purpose |
 |---|---|
 | `AGENTS.md` | Entry workflow instructions for any AI coding or research agent |
-| `.agents/skills/` | Six modular skills (`car-intake`, `car-research`, `listing-hunter`, `deal-analyzer`, `dealer-outreach`, `reply-monitor`) |
+| `.agents/skills/` | Seven modular skills (`car-intake`, `car-research`, `listing-hunter`, `deal-analyzer`, `dealer-outreach`, `reply-monitor`, `dealer-negotiation`) |
 | `carkit/` | Python 3.11+ standard-library OTD, loan, TCO, scoring, negotiation, sensitivity, and reporting engine |
 | `scripts/` | Web scraper (`scrape_listing.py`), URL verifier (`verify_links.py`), outreach GUI & reply checker (`mail_manager.py`), web-form validator & auto-filler (`form_helper.py`) |
 | `data/sample_profile/` | Public synthetic example scenario (`preferences.toml`, `market.toml`, `trims.toml`, `listings.toml`) |

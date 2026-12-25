@@ -14,6 +14,7 @@
     },
     drafts: [],
     formPreviews: {},
+    negotiation: null,
     queue: { running: false, active: null, queued: [], results: {} },
     pollTimer: null,
     seenResultTimes: {},
@@ -74,6 +75,7 @@
     const accountPillText = createNode("span", { class: "ui-icon-morph", id: "account-pill-text", text: "Checking email setup..." });
     const accountPill = createNode("span", { class: "account-pill", id: "account-pill", "data-connected": "false" }, [accountPillText]);
 
+    const btnCheckReplies = makeButton("btn-check-replies", "Check Replies", "Check your car-shopping inbox for dealer quotes and replies", "ui-btn-subtle", "frequent");
     const btnToggleContact = makeButton("btn-toggle-contact", "Contact Info", "Edit your name, email, and phone used for forms", "ui-btn-subtle", "frequent");
     const btnToggleSetup = makeButton("btn-toggle-setup", "Email Setup", "Open or hide email account setup", "ui-btn-subtle", "frequent");
     const btnTheme = makeButton("btn-theme", "Theme", "Switch light or dark theme", "", "frequent");
@@ -84,7 +86,7 @@
         createNode("h1", { text: "Quote Email Review" }),
         accountPill,
       ]),
-      createNode("div", { class: "topbar-actions" }, [btnToggleContact, btnToggleSetup, btnTheme, btnCloseTop]),
+      createNode("div", { class: "topbar-actions" }, [btnCheckReplies, btnToggleContact, btnToggleSetup, btnTheme, btnCloseTop]),
     ]);
 
     const btnHideContact = makeButton("btn-hide-contact", "Hide Contact Info", "Collapse your contact details panel", "", "frequent");
@@ -270,6 +272,25 @@
       formPreviewGrid,
     ]);
 
+    const negotiationBanner = createNode("div", { id: "negotiation-banner", class: "status-banner", role: "status", hidden: true });
+    const replyBadge = createNode("span", { class: "status-tag", id: "reply-badge", "data-state": "approved", text: "Dealer Reply" });
+    const replyFromMeta = createNode("span", { class: "vehicle-meta", id: "reply-from-meta", text: "" });
+    const btnComposeFollowup = makeButton(
+      "btn-compose-followup",
+      "Draft Counter / Follow-Up",
+      "Load a smart follow-up or competing-quote counter into the editor for review",
+      "ui-btn-subtle",
+      "frequent"
+    );
+    const replySnippet = createNode("pre", { class: "reply-snippet", id: "reply-snippet", text: "" });
+    const replyCard = createNode("div", { class: "reply-card", id: "reply-card", hidden: true }, [
+      createNode("div", { class: "form-preview-head" }, [
+        createNode("div", { class: "form-preview-title" }, [replyBadge, replyFromMeta]),
+        btnComposeFollowup,
+      ]),
+      replySnippet,
+    ]);
+
     const fieldSubject = createNode("input", { id: "field-subject", type: "text" });
     const fieldBody = createNode("textarea", { id: "field-body" });
     const fieldAiNote = createNode("input", {
@@ -280,11 +301,13 @@
 
     const editorPane = createNode("section", { class: "editor-pane ui-rubber-scroll", id: "editor-pane", "aria-live": "polite" }, [
       globalStatus,
+      negotiationBanner,
       queueBar,
       createNode("div", { class: "vehicle-bar" }, [
         createNode("div", {}, [draftHeading, draftMeta]),
         createNode("div", { class: "link-row" }, [linkListing, linkDealerContact]),
       ]),
+      replyCard,
       createNode("div", { class: "field-group" }, [
         createNode("label", { for: "field-to", title: fieldToTooltip, text: "To (Dealer Internet Sales Email)" }),
         fieldTo,
@@ -429,6 +452,7 @@
       mainWorkspace: mainWorkspace,
       accountPill: accountPill,
       accountPillText: accountPillText,
+      btnCheckReplies: btnCheckReplies,
       btnInspectAllForms: btnInspectAllForms,
       btnToggleContact: btnToggleContact,
       btnHideContact: btnHideContact,
@@ -450,6 +474,12 @@
       formUrlLink: formUrlLink,
       formNote: formNote,
       formPreviewGrid: formPreviewGrid,
+      negotiationBanner: negotiationBanner,
+      replyCard: replyCard,
+      replyBadge: replyBadge,
+      replyFromMeta: replyFromMeta,
+      replySnippet: replySnippet,
+      btnComposeFollowup: btnComposeFollowup,
       btnOpenGmailSignup: btnOpenGmailSignup,
       btnOpenOutlookSignup: btnOpenOutlookSignup,
       btnOpenTwoStep: btnOpenTwoStep,
@@ -627,8 +657,53 @@
     elements.inputPhoneOnlyRequired.checked = Boolean(state.contact.phone_only_if_required);
   }
 
+  function renderNegotiationBanner() {
+    const neg = state.negotiation;
+    if (!neg || (!neg.replied_count && !neg.written_quotes_count)) {
+      elements.negotiationBanner.hidden = true;
+      return;
+    }
+    elements.negotiationBanner.textContent = neg.advice || "";
+    elements.negotiationBanner.dataset.tone = neg.wait_recommended ? "info" : "success";
+    elements.negotiationBanner.hidden = false;
+  }
+
+  function renderReplyCard(draft) {
+    const lr = draft.last_reply;
+    const showCard = Boolean(lr || draft.status === "sent");
+    elements.replyCard.hidden = !showCard;
+    if (!showCard) return;
+    if (lr) {
+      let badgeTxt = "Replied";
+      let badgeState = "approved";
+      if (lr.quoted_otd_usd) {
+        badgeTxt = `Quoted OTD $${Math.round(Number(lr.quoted_otd_usd)).toLocaleString("en-US")}`;
+      } else if (lr.reply_kind === "phone_deflection") {
+        badgeTxt = "Asked for Phone Call";
+        badgeState = "revise";
+      } else {
+        badgeTxt = "Confirmed / Preparing Quote";
+        badgeState = "draft";
+      }
+      elements.replyBadge.textContent = badgeTxt;
+      elements.replyBadge.dataset.state = badgeState;
+      elements.replyFromMeta.textContent = [lr.from || "", lr.date || ""].filter(Boolean).join(" | ");
+      elements.replySnippet.textContent = lr.snippet || lr.subject || "";
+      elements.replySnippet.hidden = !(lr.snippet || lr.subject);
+      elements.btnComposeFollowup.textContent = lr.reply_kind === "phone_deflection" ? "Draft Email-Only Reply" : "Draft Counter / Follow-Up";
+    } else {
+      elements.replyBadge.textContent = "Awaiting Dealer Reply";
+      elements.replyBadge.dataset.state = "draft";
+      elements.replyFromMeta.textContent = draft.sent_at ? `Sent ${draft.sent_at.slice(0, 10)}` : "Sent via dealer site";
+      elements.replySnippet.textContent = "No reply matched in inbox yet. Click Check Replies above, or wait before sending follow-ups.";
+      elements.replySnippet.hidden = false;
+      elements.btnComposeFollowup.textContent = "Draft Follow-Up";
+    }
+  }
+
   function renderAccount() {
     const emailMode = hasEmailRecipients();
+    elements.btnCheckReplies.hidden = !state.account.connected;
     elements.btnToggleSetup.hidden = !emailMode;
     elements.btnInspectAllForms.hidden = emailMode;
     elements.btnApproveAll.hidden = !emailMode;
@@ -765,6 +840,8 @@
     elements.fieldBody.value = draft.body || "";
     elements.fieldBody.dataset.listingId = draft.listing_id || "";
     elements.fieldAiNote.value = draft.ai_revision_note || "";
+    renderNegotiationBanner();
+    renderReplyCard(draft);
     const hasToEmail = Boolean((draft.to_email || "").trim());
     elements.missingEmailHint.hidden = hasToEmail;
     elements.formPreviewCard.hidden = hasToEmail || isSent;
@@ -785,7 +862,7 @@
             ? "Queued in Background..."
             : "Verify & Fill Form";
     } else {
-      elements.btnApprove.textContent = draft.approved ? "Approved (Next)" : "Approve & Next";
+      elements.btnApprove.textContent = isSent ? "Sent" : draft.approved ? "Approved (Next)" : "Approve & Next";
     }
     if (draft.listing_id && state.submitNotes[draft.listing_id] && !isSent) {
       elements.formNote.textContent = state.submitNotes[draft.listing_id];
@@ -1549,6 +1626,53 @@
       enqueueBackgroundSubmit(targetIndex, formHref, consentAck);
     });
 
+    elements.btnCheckReplies.addEventListener("click", async function () {
+      elements.btnCheckReplies.disabled = true;
+      elements.btnCheckReplies.textContent = "Checking Inbox...";
+      try {
+        const res = await apiRequest("/api/replies/check", { method: "POST", body: "{}" }, 30000);
+        if (Array.isArray(res.drafts)) state.drafts = res.drafts;
+        state.negotiation = res.negotiation || state.negotiation;
+        renderAccount();
+        renderSidebar();
+        renderEditor();
+        pulseConfirm(elements.btnCheckReplies);
+        showStatus(elements.globalStatus, res.message, res.quotes_logged > 0 ? "success" : "info");
+      } catch (err) {
+        showStatus(elements.globalStatus, err.message, "error");
+      } finally {
+        elements.btnCheckReplies.disabled = false;
+        elements.btnCheckReplies.textContent = "Check Replies";
+      }
+    });
+
+    elements.btnComposeFollowup.addEventListener("click", async function () {
+      const targetIndex = state.selectedIndex;
+      elements.btnComposeFollowup.disabled = true;
+      try {
+        const res = await apiRequest("/api/draft/compose-followup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ index: targetIndex }),
+        });
+        state.drafts[targetIndex] = res.draft;
+        if (res.negotiation) state.negotiation = res.negotiation;
+        state.dirty = false;
+        renderAccount();
+        renderSidebar();
+        renderEditor();
+        pulseConfirm(elements.btnComposeFollowup);
+        const advice = state.negotiation && state.negotiation.wait_recommended
+          ? "Draft loaded below. Tip: wait for other dealers' written quotes before sending final counters."
+          : "Counter / follow-up draft loaded below. Review and approve before sending.";
+        showStatus(elements.globalStatus, advice, "info");
+      } catch (err) {
+        showStatus(elements.globalStatus, err.message, "error");
+      } finally {
+        elements.btnComposeFollowup.disabled = false;
+      }
+    });
+
     elements.btnToggleSetup.addEventListener("click", function () {
       toggleSetupDrawer();
     });
@@ -1811,6 +1935,7 @@
           state.account = preloaded.account || state.account;
           state.contact = preloaded.contact || state.contact;
           state.drafts = preloaded.drafts;
+          state.negotiation = preloaded.negotiation || null;
           const firstPendingInit = state.drafts.findIndex(function (d) {
             return d.status !== "sent" && d.status !== "skipped";
           });
@@ -1830,6 +1955,7 @@
       state.account = data.account;
       state.contact = data.contact || state.contact;
       state.drafts = data.drafts;
+      state.negotiation = data.negotiation || state.negotiation;
       renderContactFields();
       renderAccount();
       applyServerQueue(data.queue, data.drafts);

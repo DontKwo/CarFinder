@@ -44,9 +44,29 @@ def _compose_dealer_outreach(
     home_zip: str,
     signoff: str,
     include_target: bool = False,
-) -> tuple[str, str, str]:
-    """Compose a single- or multi-vehicle OTD quote email for one dealership."""
+    benchmark_item: dict[str, Any] | None = None,
+) -> tuple[str, str, str, str]:
+    """Compose a single- or multi-vehicle OTD quote email, using conquest framing when priced well above benchmark."""
     lead = group[0]
+    lead_otd = float(lead.get("asking_otd_usd", 0.0))
+    bench_otd = float(benchmark_item.get("asking_otd_usd", 0.0)) if benchmark_item else 0.0
+    bench_label = str(benchmark_item.get("label", "")) if benchmark_item else ""
+    is_conquest = (
+        benchmark_item is not None
+        and bench_otd > 0.0
+        and lead_otd - bench_otd >= 2500.0
+        and str(lead.get("label", "")).split()[1:3] != bench_label.split()[1:3]
+    )
+    strategy = "conquest_anchor" if is_conquest else "round1_initial"
+    conquest_sentence = (
+        f"I am actively comparing written Out-The-Door quotes across hybrid SUVs this week and am currently "
+        f"seeing competitive {bench_label} options around ${bench_otd:,.0f} OTD. Your vehicle remains on my "
+        f"shortlist for its MPG and long-term value, so I would need an aggressive selling price and $0 optional "
+        f"add-ons to close that gap. "
+        if is_conquest
+        else ""
+    )
+
     if len(group) == 1:
         subject = f"OTD Quote Request: {lead['label']} (VIN {lead['vin'] or lead['stock_number']})"
         target_price = lead["negotiation"]["target_selling_price_usd"]
@@ -55,13 +75,18 @@ def _compose_dealer_outreach(
             if include_target
             else "1. Best selling price before rebates\n"
         )
+        intro_tail = (
+            f"{conquest_sentence}Could you please send your best written OTD breakdown including:"
+            if is_conquest
+            else "Could you please send your best written OTD breakdown including:"
+        )
         body = (
             f"Hello {lead['dealer_name']} Internet Sales Team,\n\n"
             f"I am interested in your {lead['label']} "
             f"(VIN: {lead['vin'] or 'N/A'}, Stock #: {lead['stock_number'] or 'N/A'}) "
             f"listed at {lead['url']}.\n\n"
             f"I am located in {home_city}, {home_state} {home_zip} and am comparing upfront itemized Out-The-Door (OTD) "
-            f"quotes from several dealers this week. Could you please send your best written OTD breakdown including:\n"
+            f"quotes from several dealers this week. {intro_tail}\n"
             f"{selling_line}"
             f"2. Applicable manufacturer rebates or promotional APR offers\n"
             f"3. Dealer documentation fee\n"
@@ -70,7 +95,7 @@ def _compose_dealer_outreach(
             f"If the total OTD numbers look right, I am ready to move forward quickly.\n\n"
             f"{signoff}"
         )
-        return subject, body, lead["label"]
+        return subject, body, lead["label"], strategy
 
     identifiers = [str(item.get("vin") or item.get("stock_number") or item["listing_id"]) for item in group]
     subject = f"OTD Quote Request: {len(group)} Vehicles ({', '.join(identifiers)})"
@@ -92,7 +117,7 @@ def _compose_dealer_outreach(
         f"Out-The-Door (OTD) quotes on each one:\n\n"
         f"{vehicles_block}\n\n"
         f"I am located in {home_city}, {home_state} {home_zip} and am comparing written OTD quotes across dealers "
-        f"this week. For each vehicle listed above, could you please send a written OTD breakdown including:\n"
+        f"this week. {conquest_sentence}For each vehicle listed above, could you please send a written OTD breakdown including:\n"
         f"1. Best selling price before rebates\n"
         f"2. Applicable manufacturer rebates or promotional APR offers (by VIN)\n"
         f"3. Dealer documentation fee\n"
@@ -102,10 +127,16 @@ def _compose_dealer_outreach(
         f"{signoff}"
     )
     summary_label = f"{len(group)} vehicles: {lead['label']} + {len(group) - 1} more"
-    return subject, body, summary_label
+    return subject, body, summary_label, strategy
 
 
-def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_dir: Path, top_n: int = 5) -> int:
+def write_outreach_drafts(
+    results: dict[str, Any],
+    inp: dict[str, Any],
+    drafts_dir: Path,
+    top_n: int = 5,
+    include_conquest: bool = False,
+) -> int:
     """Create itemized OTD quote-request email drafts consolidated by dealership."""
     drafts_dir.mkdir(parents=True, exist_ok=True)
     prior_by_id: dict[str, dict[str, Any]] = {}
@@ -129,14 +160,34 @@ def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_d
     if buyer_phone:
         signoff_lines.append(buyer_phone)
     signoff = "\n".join(signoff_lines) + "\n"
+    kept = results.get("kept", [])
+    selected = list(kept[:top_n])
+    if include_conquest and kept:
+        selected_ids = {item["listing_id"] for item in selected}
+        by_make: dict[str, list[dict[str, Any]]] = {}
+        for item in kept:
+            make_key = str(item.get("label", "")).split()[1] if len(str(item.get("label", "")).split()) > 1 else "other"
+            by_make.setdefault(make_key, []).append(item)
+        for make_items in by_make.values():
+            best_for_make = make_items[0]
+            if best_for_make["listing_id"] not in selected_ids:
+                dealer_k = _dealer_group_key(best_for_make)
+                for cand in make_items:
+                    if _dealer_group_key(cand) == dealer_k and cand["listing_id"] not in selected_ids:
+                        selected.append(cand)
+                        selected_ids.add(cand["listing_id"])
+
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for item in results.get("kept", [])[:top_n]:
+    for item in selected:
         grouped.setdefault(_dealer_group_key(item), []).append(item)
 
     written = 0
     for group in grouped.values():
         lead = group[0]
         lid = lead["listing_id"]
+        same_cond = [x for x in kept if x.get("condition", "new") == lead.get("condition", "new")]
+        benchmark_pool = same_cond or kept
+        benchmark_item = min(benchmark_pool, key=lambda x: float(x.get("asking_otd_usd", 1e9))) if benchmark_pool else None
         prior = next((prior_by_id[item["listing_id"]] for item in group if item["listing_id"] in prior_by_id), {})
         if prior.get("status") == "sent":
             payload = dict(prior)
@@ -144,13 +195,14 @@ def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_d
             subject = payload["subject"]
             body = payload["body"]
         else:
-            subject, body, vehicle_label = _compose_dealer_outreach(
+            subject, body, vehicle_label, strategy = _compose_dealer_outreach(
                 group,
                 home_city,
                 home_state,
                 home_zip,
                 signoff,
                 include_target=include_target,
+                benchmark_item=benchmark_item,
             )
             dealer_email = next((str(x.get("dealer_email", "")).strip() for x in group if str(x.get("dealer_email", "")).strip()), "")
             contact_url = next((str(x.get("dealer_contact_url", "")).strip() for x in group if str(x.get("dealer_contact_url", "")).strip()), "")
@@ -174,6 +226,10 @@ def write_outreach_drafts(results: dict[str, Any], inp: dict[str, Any], drafts_d
                 "asking_price_usd": lead["asking_price_usd"],
                 "asking_otd_usd": lead["asking_otd_usd"],
                 "target_otd_usd": lead["target_otd_usd"],
+                "strategy": strategy,
+                "benchmark_otd_usd": benchmark_item.get("asking_otd_usd") if benchmark_item else None,
+                "reply_history": prior.get("reply_history", []),
+                "last_reply": prior.get("last_reply"),
                 "approved": bool(prior.get("approved", False)),
                 "ai_revision_note": str(prior.get("ai_revision_note", "")),
                 "status": prior.get("status", "draft"),
@@ -215,6 +271,34 @@ def write_report(
         f"Evaluated **{results['kept_count']}** eligible listings (**{results['pruned_count']}** pruned).",
         "",
     ]
+    cov = results.get("coverage") or {}
+    if cov:
+        lines.extend(
+            [
+                "## Search Coverage & Funnel Audit",
+                "",
+                f"- **Radius covered**: {cov.get('radius_miles', 0):.0f} miles / {cov.get('radius_hours', 0):.1f} hours"
+                + (f" ({cov['region_covered']})" if cov.get("region_covered") else ""),
+                f"- **Dealerships checked**: {cov.get('dealers_checked', 0)}",
+                f"- **Total vehicles examined**: {cov.get('total_vehicles_scanned', 0)} -> **{cov.get('eligible_kept', 0)} eligible kept**, **{cov.get('discarded_total', 0)} discarded** ({cov.get('pruned_count', results['pruned_count'])} after listing verification)",
+                "",
+            ]
+        )
+        if cov.get("dealer_rows"):
+            lines.extend(
+                [
+                    "| Dealership | Brand | Location | Dist | Vehicles Checked | Matched | Discarded | Why Discarded / Notes |",
+                    "|---|---|---|---:|---:|---:|---:|---|",
+                ]
+            )
+            for row in cov["dealer_rows"]:
+                loc = f"{row['city']}, {row['state']}".strip(", ")
+                lines.append(
+                    f"| {row['dealer_name']} | {row['brand'] or '-'} | {loc or '-'} | "
+                    f"{row['distance_miles']:.0f} mi | {row['vehicles_scanned']} | {row['vehicles_kept']} | "
+                    f"{row['vehicles_discarded']} | {row['discard_reasons'] or row['notes'] or '-'} |"
+                )
+            lines.append("")
     lines.extend(_diff_summary(prev_path, results))
 
     lines.extend(

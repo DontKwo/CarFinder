@@ -19,5 +19,6 @@ Search deeply and exhaustively across OEM locators, dealership websites, and agg
 
 1. Enumerate every city and brand dealership within `max_drive_hours` of `home_zip`, plus national/regional aggregators.
 2. Query OEM inventory endpoints and dealer inventory pages using `extract_web_content`, `search_web`, and `python scripts/scrape_listing.py <url>` (parses Schema.org JSON-LD `Vehicle`/`Offer` and HTML metadata).
-3. Collect all qualifying units (including competing stores stocking the same trim for negotiation leverage), recording VIN, stock number, MSRP, discount, add-ons, doc fee, mileage, colors, days on market, and URL.
-4. Run `python scripts/verify_links.py data/<profile>/listings.toml --update` to verify HTTP 200 status and detect soft-404/sold notices before scoring.
+3. Collect all qualifying units (including competing stores stocking the same trim for negotiation leverage, plus leading higher-MSRP contenders such as top-trim RAV4s when conquest comparison applies), recording VIN, stock number, MSRP, discount, add-ons, doc fee, mileage, colors, days on market, and URL.
+4. Log **every dealership checked** into `data/<profile>/search_log.toml` (`dealer_name`, `brand`, `city`, `state`, `distance_miles`, `drive_hours`, `inventory_url`, `vehicles_scanned`, `vehicles_matching`, `vehicles_discarded`, `discard_reasons`, `notes`) and include a `[summary]` block (`radius_miles`, `radius_hours`, `region_covered`, `all_regional_brands_checked`) so you can verify zero major regional stores were skipped and report exact search coverage + discard totals.
+5. Run `python scripts/verify_links.py data/<profile>/listings.toml --update` to verify HTTP 200 status and detect soft-404/sold notices before scoring.

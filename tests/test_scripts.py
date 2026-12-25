@@ -1,5 +1,6 @@
 """Tests for HTML/JSON-LD listing scraper, URL verifier, and email manager."""
 
+import email.message
 import json
 import tempfile
 import threading
@@ -7,12 +8,13 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Self
 from unittest.mock import MagicMock, patch
 
 from carkit.inputs import load_profile, resolved_inputs
 from carkit.model import score_listings
 from carkit.negotiation import compute_negotiation_targets
-from carkit.report import write_outreach_drafts
+from carkit.report import write_outreach_drafts, write_report
 from scripts.form_helper import (
     _build_browser_autofill_script,
     _build_submit_readiness_script,
@@ -22,14 +24,18 @@ from scripts.form_helper import (
 )
 from scripts.mail_manager import (
     _create_review_server,
+    _extract_plain_body,
     _send_selected_drafts,
     append_quote_toml,
+    build_negotiation_state,
+    compose_followup_draft,
     infer_provider,
     load_contact_profile,
     load_drafts,
     parse_dealer_reply,
     save_contact_profile,
     save_draft,
+    sync_inbox_replies,
 )
 from scripts.scrape_listing import extract_listing_fields
 from scripts.send_outreach import load_drafts as load_legacy_drafts
@@ -756,6 +762,118 @@ class ScriptTests(unittest.TestCase):
         readiness_js = _build_submit_readiness_script()
         self.assertIn("DealeronLead", readiness_js)
         self.assertIn("focusout", readiness_js)
+
+    def test_search_coverage_conquest_html_reply_and_followup_composer(self) -> None:
+        html_msg = email.message.EmailMessage()
+        html_msg["From"] = '"Harper Barlowe - Kia of Puyallup" <sales@kiaofpuyallup.example>'
+        html_msg["Reply-To"] = "harper@kiaofpuyallup.example"
+        html_msg["Subject"] = "Your Sportage Quote"
+        html_msg.set_content(
+            "<html><head><style>.x{color:red}</style></head><body>"
+            "<p>Hi Joshua, would you be open to a quick phone call on VIN 111AAA111AAA11111?</p></body></html>",
+            subtype="html",
+        )
+        extracted = _extract_plain_body(html_msg)
+        self.assertIn("quick phone call", extracted)
+        self.assertNotIn("color:red", extracted)
+        parsed = parse_dealer_reply(extracted)
+        self.assertEqual(parsed["reply_kind"], "phone_deflection")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            prof = root / "profile"
+            drafts_dir = root / "drafts"
+            out_dir = root / "out"
+            prof.mkdir(parents=True)
+            drafts_dir.mkdir(parents=True)
+            (prof / "preferences.toml").write_text(
+                '[buyer]\nprofile_name = "t"\nbuyer_name = "Pat Taylor"\nhome_zip = "98029"\nmax_drive_miles = 185.0\nmax_drive_hours = 3.0\ninclude_phone = false\n'
+                '[features]\nrequired = ["hybrid", "awd"]\n[scope]\nmin_year = 2026\nmax_year = 2027\n',
+                encoding="utf-8",
+            )
+            (prof / "market.toml").write_text("[tax]\nsales_tax_rate = 0.10\n[fees]\ndoc_fee_cap_usd = 200.0\n", encoding="utf-8")
+            (prof / "trims.toml").write_text(
+                '[[trims]]\nid = "kia_sxp"\nmake = "Kia"\nmodel = "Sportage"\nyear = 2027\ntrim = "SX-P"\n'
+                'msrp_usd = 42000\nmpg_combined = 35\ncargo_behind_2nd_cuft = 39.6\nfeatures = ["hybrid", "awd"]\n'
+                '[[trims]]\nid = "toyota_rav"\nmake = "Toyota"\nmodel = "RAV4"\nyear = 2026\ntrim = "XSE"\n'
+                'msrp_usd = 48000\nmpg_combined = 41\ncargo_behind_2nd_cuft = 37.8\nfeatures = ["hybrid", "awd"]\n',
+                encoding="utf-8",
+            )
+            (prof / "listings.toml").write_text(
+                '[[listings]]\nid = "k1"\ntrim_id = "kia_sxp"\nyear = 2027\nvin = "111AAA111AAA11111"\ndealer_name = "Kia Store"\n'
+                'dealer_city = "Puyallup"\ndealer_state = "WA"\ndistance_miles = 35\ndrive_hours = 0.7\nasking_price_usd = 40000\nurl = "https://k.example/1"\nurl_status = 200\n'
+                '[[listings]]\nid = "t1"\ntrim_id = "toyota_rav"\nyear = 2026\nvin = "222BBB222BBB22222"\ndealer_name = "Toyota Store"\n'
+                'dealer_city = "Seattle"\ndealer_state = "WA"\ndistance_miles = 18\ndrive_hours = 0.4\nasking_price_usd = 47000\nurl = "https://t.example/1"\nurl_status = 200\n',
+                encoding="utf-8",
+            )
+            (prof / "search_log.toml").write_text(
+                '[summary]\nradius_miles = 185.0\nradius_hours = 3.0\nregion_covered = "Seattle-Portland"\n'
+                '[[dealers]]\ndealer_name = "Kia Store"\nbrand = "Kia"\ncity = "Puyallup"\nstate = "WA"\ndistance_miles = 35\nvehicles_scanned = 12\nvehicles_matching = 1\nvehicles_discarded = 11\ndiscard_reasons = "lower trims"\n'
+                '[[dealers]]\ndealer_name = "Toyota Store"\nbrand = "Toyota"\ncity = "Seattle"\nstate = "WA"\ndistance_miles = 18\nvehicles_scanned = 18\nvehicles_matching = 1\nvehicles_discarded = 17\ndiscard_reasons = "missing 360 camera"\n',
+                encoding="utf-8",
+            )
+            (prof / ".mail_account.json").write_text(
+                json.dumps({"email": "buyer@example.com", "password": "pw", "imap_host": "imap.example.com", "imap_port": 993}),
+                encoding="utf-8",
+            )
+
+            inp = resolved_inputs(load_profile(prof), "v")
+            res = score_listings(inp)
+            self.assertEqual(res["coverage"]["dealers_checked"], 2)
+            self.assertEqual(res["coverage"]["total_vehicles_scanned"], 30)
+            self.assertEqual(res["coverage"]["eligible_kept"], 2)
+            self.assertEqual(res["coverage"]["discarded_total"], 28)
+
+            write_report(res, [], inp, out_dir)
+            self.assertIn("Search Coverage & Funnel Audit", (out_dir / "report.md").read_text(encoding="utf-8"))
+
+            written = write_outreach_drafts(res, inp, drafts_dir, top_n=1, include_conquest=True)
+            self.assertEqual(written, 2)
+            loaded = [d for _, d in load_drafts(drafts_dir)]
+            toyota_draft = next(d for d in loaded if d["listing_id"] == "t1")
+            self.assertEqual(toyota_draft["strategy"], "conquest_anchor")
+            self.assertIn("competitive", toyota_draft["body"])
+
+            for p, d in load_drafts(drafts_dir):
+                d["status"] = "sent"
+                save_draft(p, d)
+
+            class _FakeImap:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    self.selected = False
+                def __enter__(self) -> Self:
+                    return self
+                def __exit__(self, *args: object) -> None:
+                    self.selected = False
+                def login(self, user: str, pw: str) -> None:
+                    self.selected = bool(user and pw)
+                def select(self, box: str) -> None:
+                    self.selected = bool(box)
+                def search(self, charset: object, crit: str) -> tuple[str, list[bytes]]:
+                    return "OK", [b"1"]
+                def fetch(self, num: bytes, fmt: str) -> tuple[str, list[tuple[bytes, bytes]]]:
+                    return "OK", [(b"1", bytes(html_msg))]
+
+            with patch("scripts.mail_manager.imaplib.IMAP4_SSL", _FakeImap):
+                sync_res = sync_inbox_replies(prof, drafts_dir)
+            self.assertEqual(sync_res["matched"], 1)
+            self.assertTrue(sync_res["negotiation"]["wait_recommended"])
+            updated_k1 = next(d for d in sync_res["drafts"] if d["listing_id"] == "k1")
+            self.assertEqual(updated_k1["to_email"], "harper@kiaofpuyallup.example")
+            self.assertEqual(updated_k1["last_reply"]["reply_kind"], "phone_deflection")
+
+            subj, body, strategy = compose_followup_draft(prof, updated_k1, sync_res["drafts"])
+            self.assertEqual(strategy, "email_only_followup")
+            self.assertIn("over email", body)
+            self.assertTrue(subj.startswith("Re:"))
+
+            append_quote_toml(prof, {"listing_id": "t1", "quoted_otd_usd": 43200.0, "retrieved": "2026-12-25"})
+            updated_k1["last_reply"]["reply_kind"] = "written_quote"
+            neg_state = build_negotiation_state(prof, drafts_dir)
+            self.assertEqual(neg_state["best_quoted_otd_usd"], 43200.0)
+            _, counter_body, counter_strat = compose_followup_draft(prof, updated_k1, sync_res["drafts"])
+            self.assertEqual(counter_strat, "round2_counter")
+            self.assertIn("$43,200", counter_body)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--draft-emails", action="store_true", help="Generate dealer quote email drafts")
     parser.add_argument("--top", type=int, default=5, help="Number of top listings to draft emails for")
     parser.add_argument("--all-drafts", action="store_true", help="Generate email drafts for all kept listings")
+    parser.add_argument(
+        "--conquest",
+        action="store_true",
+        help="Include leading higher-priced competing brands framed with competitive benchmark anchors",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Output directory (defaults to out/<profile>)")
     args = parser.parse_args(argv)
 
@@ -34,10 +39,18 @@ def main(argv: list[str] | None = None) -> int:
     write_sources(Path(raw["research_dir"]), out_dir / "sources.md")
     if args.draft_emails:
         draft_limit = results["kept_count"] if args.all_drafts else args.top
-        write_outreach_drafts(results, inp, out_dir / "outreach_drafts", top_n=draft_limit)
+        write_outreach_drafts(
+            results,
+            inp,
+            out_dir / "outreach_drafts",
+            top_n=draft_limit,
+            include_conquest=args.conquest,
+        )
 
+    cov = results.get("coverage") or {}
     sys.stdout.write(
-        f"Kept {results['kept_count']} listings, pruned {results['pruned_count']}. Report: {out_dir / 'report.md'}\n"
+        f"Checked {cov.get('dealers_checked', 0)} dealers ({cov.get('total_vehicles_scanned', results['kept_count'] + results['pruned_count'])} vehicles scanned): "
+        f"Kept {results['kept_count']} eligible, discarded {cov.get('discarded_total', results['pruned_count'])} ({results['pruned_count']} pruned). Report: {out_dir / 'report.md'}\n"
     )
     return 0
 

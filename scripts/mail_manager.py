@@ -2,7 +2,10 @@
 
 import argparse
 import email
+import email.header
+import email.utils
 import getpass
+import html as html_lib
 import imaplib
 import importlib
 import json
@@ -16,6 +19,7 @@ import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from datetime import UTC, datetime
@@ -49,6 +53,8 @@ OTD_RE = re.compile(r"(?:out[- ]the[- ]door|otd|total(?:\s+cash)?\s+price)\D{0,2
 SELLING_RE = re.compile(r"(?:selling\s+price|sale\s+price|vehicle\s+price|our\s+price)\D{0,25}\$([0-9]{2},[0-9]{3}(?:\.[0-9]{2})?)", re.IGNORECASE)
 DOC_RE = re.compile(r"(?:doc(?:umentation)?\s+fee)\D{0,20}\$([0-9]{2,4}(?:\.[0-9]{2})?)", re.IGNORECASE)
 ADDON_RE = re.compile(r"(?:add[- ]?ons?|accessories)\D{0,20}\$([0-9,]{1,6}(?:\.[0-9]{2})?)", re.IGNORECASE)
+REBATE_RE = re.compile(r"(?:rebate|incentive|bonus\s+cash)\D{0,20}\$([0-9,]{1,5}(?:\.[0-9]{2})?)", re.IGNORECASE)
+PHONE_DEFLECT_RE = re.compile(r"quick\s+phone\s+call|hop\s+on\s+a\s+call|schedule\s+a\s+call|best\s+(?:number|time)\s+to\s+(?:call|reach)", re.IGNORECASE)
 VIN_RE = re.compile(r"\b([A-HJ-NPR-Z0-9]{17})\b")
 
 
@@ -177,25 +183,42 @@ def save_draft(json_path: Path, payload: dict[str, Any]) -> None:
     json_path.with_suffix(".eml").write_bytes(bytes(eml))
 
 
-def parse_dealer_reply(body_text: str) -> dict[str, float | str | None]:
-    """Extract OTD, selling price, doc fee, add-ons, and VIN from dealer email text."""
+def parse_dealer_reply(body_text: str) -> dict[str, Any]:
+    """Extract OTD, selling price, doc fee, add-ons, VIN, and reply intent from dealer email text."""
     def _num(pattern: re.Pattern[str]) -> float | None:
         match = pattern.search(body_text)
         return float(match.group(1).replace(",", "")) if match else None
 
     vin_match = VIN_RE.search(body_text)
+    quoted_otd = _num(OTD_RE)
+    quoted_selling = _num(SELLING_RE)
+    if quoted_otd or quoted_selling:
+        reply_kind = "written_quote"
+    elif PHONE_DEFLECT_RE.search(body_text):
+        reply_kind = "phone_deflection"
+    else:
+        reply_kind = "ack_pending"
+
     return {
-        "quoted_otd_usd": _num(OTD_RE),
-        "quoted_selling_price_usd": _num(SELLING_RE),
+        "quoted_otd_usd": quoted_otd,
+        "quoted_selling_price_usd": quoted_selling,
         "doc_fee_usd": _num(DOC_RE),
         "addons_usd": _num(ADDON_RE),
+        "rebates_included_usd": _num(REBATE_RE),
         "vin": vin_match.group(1) if vin_match else None,
+        "reply_kind": reply_kind,
     }
 
 
 def append_quote_toml(profile_dir: Path, quote_entry: dict[str, Any]) -> Path:
-    """Append a parsed dealer quote block into data/<profile>/quotes.toml."""
+    """Append a parsed dealer quote block into data/<profile>/quotes.toml without duplicating."""
     quotes_path = profile_dir / "quotes.toml"
+    existing = quotes_path.read_text(encoding="utf-8") if quotes_path.exists() else ""
+    if existing and quote_entry.get("listing_id") and quote_entry.get("quoted_otd_usd"):
+        lid_token = f'listing_id = "{quote_entry["listing_id"]}"'
+        otd_token = f"quoted_otd_usd = {quote_entry['quoted_otd_usd']}"
+        if lid_token in existing and otd_token in existing:
+            return quotes_path
     lines = ["\n[[quotes]]"]
     for key, value in quote_entry.items():
         if value is None:
@@ -206,7 +229,6 @@ def append_quote_toml(profile_dir: Path, quote_entry: dict[str, Any]) -> Path:
             escaped = str(value).replace('"', '\\"')
             lines.append(f'{key} = "{escaped}"')
     lines.append("")
-    existing = quotes_path.read_text(encoding="utf-8") if quotes_path.exists() else ""
     quotes_path.write_text(existing + "\n".join(lines), encoding="utf-8")
     return quotes_path
 
@@ -243,6 +265,10 @@ def _send_email(cfg: dict[str, Any], draft: dict[str, Any]) -> str:
     msg["From"] = cfg["email"]
     msg["To"] = recipient
     msg["Subject"] = draft["subject"]
+    reply_msg_id = str(draft.get("reply_to_message_id", "")).strip()
+    if reply_msg_id:
+        msg["In-Reply-To"] = reply_msg_id
+        msg["References"] = reply_msg_id
     msg.set_content(draft["body"])
     msg_id = email.utils.make_msgid(domain=cfg["email"].split("@")[-1])
     msg["Message-ID"] = msg_id
@@ -345,59 +371,333 @@ def _cmd_send(args: argparse.Namespace) -> int:
     return 0
 
 
+def _decode_mime_header(value: str | None) -> str:
+    if not value:
+        return ""
+    chunks = []
+    for raw_part, charset in email.header.decode_header(value):
+        if isinstance(raw_part, bytes):
+            chunks.append(raw_part.decode(charset or "utf-8", errors="replace"))
+        else:
+            chunks.append(str(raw_part))
+    return "".join(chunks).strip()
+
+
+def _html_to_text(raw_html: str) -> str:
+    cleaned = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<(?:br|/p|/div|/li|/tr|h[1-6])\b[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html_lib.unescape(cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n\s*\n+", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _extract_plain_body(raw_msg: email.message.Message) -> str:
-    if raw_msg.is_multipart():
-        for part in raw_msg.walk():
-            if part.get_content_type() == "text/plain":
-                payload = part.get_payload(decode=True)
-                if isinstance(payload, bytes):
-                    return payload.decode("utf-8", errors="replace")
-    payload = raw_msg.get_payload(decode=True)
-    return payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else str(payload or "")
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    for part in (raw_msg.walk() if raw_msg.is_multipart() else [raw_msg]):
+        ctype = part.get_content_type()
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes):
+            continue
+        decoded = payload.decode(part.get_content_charset() or "utf-8", errors="replace").strip()
+        if ctype == "text/plain" and decoded:
+            plain_parts.append(decoded)
+        elif ctype == "text/html" and decoded:
+            html_parts.append(decoded)
+    if plain_parts:
+        return "\n".join(plain_parts).strip()
+    if html_parts:
+        return _html_to_text("\n".join(html_parts))
+    return ""
 
 
-def _cmd_check_replies(args: argparse.Namespace) -> int:
-    cfg = json.loads(mail_config_path(args.profile_dir).read_text(encoding="utf-8"))
-    sent_log = args.profile_dir / "sent_log.local.json"
+def _default_drafts_dir(profile_dir: Path) -> Path:
+    return profile_dir.parent.parent / "out" / profile_dir.name / "outreach_drafts"
+
+
+def _load_quotes_toml(profile_dir: Path) -> list[dict[str, Any]]:
+    quotes_path = profile_dir / "quotes.toml"
+    if not quotes_path.exists():
+        return []
+    with quotes_path.open("rb") as fh:
+        return list(tomllib.load(fh).get("quotes", []))
+
+
+def build_negotiation_state(profile_dir: Path, drafts_dir: Path | None = None) -> dict[str, Any]:
+    """Summarize dealer reply progress, lowest competing OTD quote, and anti-rush wait advice."""
+    resolved_drafts = drafts_dir or _default_drafts_dir(profile_dir)
+    draft_items = [d for _, d in load_drafts(resolved_drafts)] if resolved_drafts.exists() else []
+    quotes = _load_quotes_toml(profile_dir)
+
+    contacted = [d for d in draft_items if d.get("status") == "sent" or d.get("last_reply")]
+    replied = [d for d in draft_items if d.get("last_reply")]
+    written_quotes = [q for q in quotes if q.get("quoted_otd_usd") or q.get("quoted_selling_price_usd")]
+
+    best_quote: dict[str, Any] | None = None
+    otd_quotes = [q for q in quotes if float(q.get("quoted_otd_usd") or 0.0) > 0.0]
+    if otd_quotes:
+        best_quote = min(otd_quotes, key=lambda q: float(q["quoted_otd_usd"]))
+
+    best_quoted_otd = float(best_quote["quoted_otd_usd"]) if best_quote else None
+    best_quoted_dealer = ""
+    if best_quote:
+        matched_d = next((d for d in draft_items if d.get("listing_id") == best_quote.get("listing_id")), None)
+        best_quoted_dealer = str((matched_d or {}).get("dealer_name") or best_quote.get("listing_id") or "")
+
+    best_market_otd = min(
+        (float(d.get("target_otd_usd") or d.get("asking_otd_usd") or 0.0) for d in draft_items if float(d.get("asking_otd_usd") or 0.0) > 0.0),
+        default=None,
+    )
+    awaiting = max(0, len(contacted) - len(replied))
+    wait_recommended = bool(contacted and (awaiting > 0 or len(written_quotes) < 2))
+    if not contacted:
+        advice = "Send initial quote requests first, then check replies once dealers respond."
+    elif not replied:
+        advice = f"Waiting on replies from all {len(contacted)} contacted dealer(s). Avoid immediate follow-ups yet."
+    elif len(written_quotes) == 0:
+        advice = (
+            f"{len(replied)} of {len(contacted)} dealer(s) replied without written OTD numbers yet "
+            f"({awaiting} still pending). Ask non-numeric replies to keep quotes over email, and wait for "
+            f"written OTD totals before sending competitive counter-offers."
+        )
+    elif awaiting > 0:
+        advice = (
+            f"Best written quote so far is ${best_quoted_otd:,.0f} OTD ({best_quoted_dealer}), with "
+            f"{awaiting} dealer(s) still pending. Wait for the remaining initial quotes before sending final counters."
+        )
+    else:
+        advice = f"All {len(contacted)} dealer(s) accounted for. Best written quote is ${best_quoted_otd:,.0f} OTD ({best_quoted_dealer}); ready to counter higher quotes."
+
+    return {
+        "total_drafts": len(draft_items),
+        "contacted_count": len(contacted),
+        "replied_count": len(replied),
+        "written_quotes_count": len(written_quotes),
+        "awaiting_reply_count": awaiting,
+        "best_quoted_otd_usd": best_quoted_otd,
+        "best_quoted_dealer": best_quoted_dealer,
+        "best_market_otd_usd": best_market_otd,
+        "wait_recommended": wait_recommended,
+        "advice": advice,
+    }
+
+
+def _match_mail_to_drafts(
+    draft_entries: list[tuple[Path, dict[str, Any]]],
+    from_hdr: str,
+    reply_to_hdr: str,
+    subject: str,
+    body: str,
+) -> tuple[Path, dict[str, Any]] | None:
+    haystack = f"{from_hdr}\n{reply_to_hdr}\n{subject}\n{body}".lower()
+    _, reply_addr = email.utils.parseaddr(reply_to_hdr or from_hdr)
+    _, from_addr = email.utils.parseaddr(from_hdr)
+    sender_addr = (reply_addr or from_addr).strip().lower()
+    sender_domain = sender_addr.split("@")[-1] if "@" in sender_addr else ""
+    if sender_domain in ("accounts.google.com", "google.com"):
+        return None
+
+    for path, draft in draft_entries:
+        vins = [str(v).strip().lower() for v in draft.get("vins", []) if str(v).strip()]
+        if draft.get("vin"):
+            vins.extend(part.strip().lower() for part in str(draft["vin"]).split(",") if part.strip())
+        if any(len(v) == 17 and v in haystack for v in vins):
+            return path, draft
+
+    for path, draft in draft_entries:
+        to_email = str(draft.get("to_email", "")).strip().lower()
+        if to_email and sender_addr and (to_email == sender_addr or to_email.split("@")[-1] == sender_domain):
+            return path, draft
+        url_host = urllib.parse.urlparse(str(draft.get("dealer_contact_url") or draft.get("listing_url") or "")).netloc.lower()
+        url_core = url_host.replace("www.", "").split(".")[0]
+        if url_core and len(url_core) >= 5 and url_core in haystack:
+            return path, draft
+        dealer_name = str(draft.get("dealer_name", "")).strip().lower()
+        dealer_short = dealer_name.split("(")[0].strip()
+        if dealer_short and len(dealer_short) >= 6 and dealer_short in f"{from_hdr}\n{subject}\n{body}".lower():
+            return path, draft
+    return None
+
+
+def sync_inbox_replies(profile_dir: Path, drafts_dir: Path | None = None) -> dict[str, Any]:
+    """Fetch recent inbox emails, parse OTD numbers/replies, update drafts + quotes.toml, and summarize leverage."""
+    cfg_path = mail_config_path(profile_dir)
+    if not cfg_path.exists():
+        raise ValueError("No dedicated car-shopping email account is connected yet.")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not cfg.get("imap_host") or not cfg.get("email") or not cfg.get("password"):
+        raise ValueError("Saved email settings are missing login details. Reconnect your car-shopping email first.")
+
+    resolved_drafts = drafts_dir or _default_drafts_dir(profile_dir)
+    draft_entries = load_drafts(resolved_drafts) if resolved_drafts.exists() else []
+    sent_log = profile_dir / "sent_log.local.json"
     sent_items: list[dict[str, Any]] = json.loads(sent_log.read_text(encoding="utf-8")) if sent_log.exists() else []
-    if not sent_items:
-        sys.stdout.write("No sent emails logged yet.\n")
-        return 0
+    if not draft_entries and not sent_items:
+        return {"matched": 0, "quotes_logged": 0, "drafts": [], "negotiation": build_negotiation_state(profile_dir, resolved_drafts)}
 
     ctx = ssl.create_default_context()
+    new_replies = 0
+    quotes_logged = 0
     with imaplib.IMAP4_SSL(cfg["imap_host"], int(cfg["imap_port"]), ssl_context=ctx) as mailbox:
         mailbox.login(cfg["email"], cfg["password"])
         mailbox.select("INBOX")
         _, msg_nums = mailbox.search(None, "ALL")
         recent_ids = (msg_nums[0].split())[-50:]
-        matched = 0
         for num in recent_ids:
             _, data_parts = mailbox.fetch(num, "(RFC822)")
             if not data_parts or not isinstance(data_parts[0], tuple):
                 continue
             parsed_mail = email.message_from_bytes(data_parts[0][1])
-            subj = str(parsed_mail.get("Subject", ""))
+            from_hdr = _decode_mime_header(parsed_mail.get("From"))
+            reply_to_hdr = _decode_mime_header(parsed_mail.get("Reply-To"))
+            subj = _decode_mime_header(parsed_mail.get("Subject"))
+            date_hdr = _decode_mime_header(parsed_mail.get("Date"))
+            msg_id = str(parsed_mail.get("Message-ID") or f"{date_hdr}|{subj}").strip()
             body = _extract_plain_body(parsed_mail)
-            for sent in sent_items:
-                vin = sent.get("vin", "")
-                if (vin and vin in (subj + body)) or (sent["subject"] and sent["subject"] in subj):
-                    parsed_quote = parse_dealer_reply(body)
-                    if parsed_quote["quoted_otd_usd"] or parsed_quote["quoted_selling_price_usd"]:
-                        append_quote_toml(
-                            args.profile_dir,
-                            {
-                                "listing_id": sent["listing_id"],
-                                "quoted_selling_price_usd": parsed_quote["quoted_selling_price_usd"],
-                                "quoted_otd_usd": parsed_quote["quoted_otd_usd"],
-                                "addons_usd": parsed_quote["addons_usd"] or 0.0,
-                                "doc_fee_usd": parsed_quote["doc_fee_usd"],
-                                "retrieved": datetime.now(UTC).date().isoformat(),
-                            },
-                        )
-                        matched += 1
-                    else:
-                        sys.stdout.write(f"Follow-up needed for {sent['listing_id']}: reply lacked clear OTD numbers.\n")
-        sys.stdout.write(f"Checked inbox. Logged {matched} new dealer quote(s) into quotes.toml.\n")
+            if not body:
+                continue
+
+            matched = _match_mail_to_drafts(draft_entries, from_hdr, reply_to_hdr, subj, body)
+            parsed_quote = parse_dealer_reply(body)
+            target_lid = ""
+            if matched is not None:
+                d_path, draft = matched
+                target_lid = str(draft["listing_id"])
+                history = list(draft.get("reply_history") or [])
+                if not any(item.get("message_id") == msg_id for item in history):
+                    _, reply_addr = email.utils.parseaddr(reply_to_hdr or from_hdr)
+                    snippet_lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+                    entry = {
+                        "message_id": msg_id,
+                        "date": date_hdr,
+                        "from": from_hdr,
+                        "reply_to": reply_addr,
+                        "subject": subj,
+                        "snippet": "\n".join(snippet_lines[:8])[:650],
+                        "reply_kind": parsed_quote["reply_kind"],
+                        "quoted_otd_usd": parsed_quote["quoted_otd_usd"],
+                        "quoted_selling_price_usd": parsed_quote["quoted_selling_price_usd"],
+                        "doc_fee_usd": parsed_quote["doc_fee_usd"],
+                        "addons_usd": parsed_quote["addons_usd"],
+                        "vin": parsed_quote["vin"],
+                    }
+                    history.append(entry)
+                    draft["reply_history"] = history
+                    draft["last_reply"] = entry
+                    draft["reply_to_message_id"] = msg_id
+                    if reply_addr and not str(draft.get("to_email", "")).strip() and "no-reply" not in reply_addr.lower() and "noreply" not in reply_addr.lower():
+                        draft["to_email"] = reply_addr
+                    save_draft(d_path, draft)
+                    new_replies += 1
+            else:
+                for sent in sent_items:
+                    vin = str(sent.get("vin", "")).strip()
+                    if (vin and vin in (subj + body)) or (sent.get("subject") and sent["subject"] in subj):
+                        target_lid = str(sent["listing_id"])
+                        break
+
+            if target_lid and (parsed_quote["quoted_otd_usd"] or parsed_quote["quoted_selling_price_usd"]):
+                append_quote_toml(
+                    profile_dir,
+                    {
+                        "listing_id": target_lid,
+                        "quoted_selling_price_usd": parsed_quote["quoted_selling_price_usd"],
+                        "quoted_otd_usd": parsed_quote["quoted_otd_usd"],
+                        "rebates_included_usd": parsed_quote["rebates_included_usd"],
+                        "addons_usd": parsed_quote["addons_usd"] or 0.0,
+                        "doc_fee_usd": parsed_quote["doc_fee_usd"],
+                        "retrieved": datetime.now(UTC).date().isoformat(),
+                    },
+                )
+                quotes_logged += 1
+
+    refreshed = [d for _, d in load_drafts(resolved_drafts)] if resolved_drafts.exists() else []
+    negotiation = build_negotiation_state(profile_dir, resolved_drafts)
+    return {
+        "matched": new_replies,
+        "quotes_logged": quotes_logged,
+        "drafts": refreshed,
+        "negotiation": negotiation,
+    }
+
+
+def compose_followup_draft(
+    profile_dir: Path,
+    draft: dict[str, Any],
+    all_drafts: list[dict[str, Any]],
+) -> tuple[str, str, str]:
+    """Build a competitive Round 2 counter-offer or email-only OTD follow-up from live quotes/benchmarks."""
+    contact = load_contact_profile(profile_dir)
+    full_name = f"{contact.get('first_name', '')} {contact.get('last_name', '')}".strip() or "[Your Name]"
+    signoff_phone = "" if contact.get("omit_phone_in_text") else str(contact.get("phone", "")).strip()
+    signoff = f"Best,\n{full_name}" + (f"\n{signoff_phone}" if signoff_phone else "")
+
+    quotes = _load_quotes_toml(profile_dir)
+    dealer_name = str(draft.get("dealer_name") or "Sales Team")
+    last_reply = draft.get("last_reply") or {}
+    reply_kind = str(last_reply.get("reply_kind", ""))
+    reply_subj = str(last_reply.get("subject") or draft.get("subject") or "OTD Quote Follow-Up")
+    subj = reply_subj if reply_subj.lower().startswith("re:") else f"Re: {reply_subj}"
+
+    other_otds = [
+        float(q["quoted_otd_usd"])
+        for q in quotes
+        if q.get("listing_id") != draft.get("listing_id") and float(q.get("quoted_otd_usd") or 0.0) > 0.0
+    ]
+    competing_otd = min(other_otds) if other_otds else None
+    target_otd = float(draft.get("target_otd_usd") or 0.0)
+    benchmark_otd = float(draft.get("benchmark_otd_usd") or 0.0)
+
+    if reply_kind == "phone_deflection":
+        body = (
+            f"Hi {dealer_name} Team,\n\n"
+            f"Thank you for confirming receipt of my inquiry. I am keeping all quote comparisons in writing over email "
+            f"while gathering itemized breakdowns from several dealerships this week.\n\n"
+            f"Please send the itemized Out-The-Door breakdown here by email (selling price before rebates, rebates/APR "
+            f"options, doc fee, confirming $0 dealer add-ons, and tax/title for ZIP {contact.get('home_zip') or '98029'}). "
+            f"Once I review the numbers across dealers, I will follow up directly with the winning store.\n\n"
+            f"{signoff}\n"
+        )
+        return subj, body, "email_only_followup"
+
+    if competing_otd:
+        anchor_text = (
+            f"I currently have a competing written quote at ${competing_otd:,.0f} OTD on a comparable vehicle and am "
+            f"ready to put down a deposit on the strongest offer."
+        )
+        ask_price = min(target_otd, competing_otd) if target_otd > 0 else competing_otd
+        goal_line = f"If you can match or beat ${ask_price:,.0f} OTD with $0 dealer add-ons, I would love to finalize with you."
+        strategy = "round2_counter"
+    elif target_otd > 0 and benchmark_otd > 0 and float(draft.get("asking_otd_usd") or 0.0) - benchmark_otd >= 2500.0:
+        anchor_text = (
+            f"I am actively weighing lower-priced competing hybrid options around ${benchmark_otd:,.0f} OTD."
+        )
+        goal_line = f"Can your team tighten selling price toward ${target_otd:,.0f} OTD with $0 optional add-ons to keep this vehicle in the running?"
+        strategy = "conquest_anchor"
+    else:
+        offer_line = f"around ${target_otd:,.0f} OTD" if target_otd > 0 else "with your sharpest selling price"
+        anchor_text = "I am wrapping up comparisons across written dealership quotes this week."
+        goal_line = f"If you can put together your strongest written OTD breakdown ({offer_line}, $0 optional add-ons), let me know so I can compare it directly."
+        strategy = "round2_counter"
+
+    body = (
+        f"Hi {dealer_name} Team,\n\n"
+        f"Thanks for the update on {draft.get('vehicle_label') or 'this vehicle'}. {anchor_text} {goal_line}\n\n"
+        f"{signoff}\n"
+    )
+    return subj, body, strategy
+
+
+def _cmd_check_replies(args: argparse.Namespace) -> int:
+    drafts_dir = getattr(args, "drafts_dir", None) or _default_drafts_dir(args.profile_dir)
+    summary = sync_inbox_replies(args.profile_dir, drafts_dir)
+    neg = summary["negotiation"]
+    sys.stdout.write(
+        f"Checked inbox. Matched {summary['matched']} new dealer email(s), logged {summary['quotes_logged']} written quote(s). "
+        f"{neg['advice']}\n"
+    )
     return 0
 
 
@@ -625,7 +925,21 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                             c_path, c_draft = cur_match
                             c_draft["status"] = "sent"
                             c_draft["approved"] = True
+                            c_draft["sent_at"] = datetime.now(UTC).isoformat()
                             save_draft(c_path, c_draft)
+                            sent_log = profile_dir / "sent_log.local.json"
+                            history = json.loads(sent_log.read_text(encoding="utf-8")) if sent_log.exists() else []
+                            if not any(x.get("listing_id") == listing_id for x in history):
+                                history.append(
+                                    {
+                                        "listing_id": listing_id,
+                                        "vin": c_draft.get("vin", ""),
+                                        "to_email": c_draft.get("to_email", ""),
+                                        "subject": c_draft.get("subject", ""),
+                                        "sent_at": c_draft["sent_at"],
+                                    }
+                                )
+                                sent_log.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
             with lock:
                 queue_state["results"][listing_id] = {
@@ -684,8 +998,9 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     account = _safe_account_summary(profile_dir)
                     contact = load_contact_profile(profile_dir)
                     queue = _queue_snapshot(queue_state)
+                    negotiation = build_negotiation_state(profile_dir, drafts_dir)
                 initial_json = json.dumps(
-                    {"account": account, "contact": contact, "drafts": drafts, "queue": queue}
+                    {"account": account, "contact": contact, "drafts": drafts, "queue": queue, "negotiation": negotiation}
                 ).replace("</", "<\\/")
                 html_bytes = _load_ui_asset("outreach_ui.html").decode("utf-8").replace(
                     '<script id="initial-state" type="application/json">{}</script>',
@@ -741,7 +1056,11 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     account = _safe_account_summary(profile_dir)
                     contact = load_contact_profile(profile_dir)
                     queue = _queue_snapshot(queue_state)
-                self._send_json(HTTPStatus.OK, {"account": account, "contact": contact, "drafts": drafts, "queue": queue})
+                    negotiation = build_negotiation_state(profile_dir, drafts_dir)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"account": account, "contact": contact, "drafts": drafts, "queue": queue, "negotiation": negotiation},
+                )
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown route."})
 
@@ -808,6 +1127,39 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                     with lock:
                         contact, updated_drafts = save_contact_profile(profile_dir, drafts_dir, body)
                     self._send_json(HTTPStatus.OK, {"contact": contact, "drafts": updated_drafts})
+                    return
+
+                if route == "/api/replies/check":
+                    res = sync_inbox_replies(profile_dir, drafts_dir)
+                    neg = res["negotiation"]
+                    msg = f"Inbox checked: {res['matched']} new dealer reply(s), {res['quotes_logged']} written quote(s) saved. {neg['advice']}"
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "drafts": res["drafts"],
+                            "negotiation": neg,
+                            "matched": res["matched"],
+                            "quotes_logged": res["quotes_logged"],
+                            "message": msg,
+                        },
+                    )
+                    return
+
+                if route == "/api/draft/compose-followup":
+                    with lock:
+                        drafts = load_drafts(drafts_dir)
+                        idx = int(body["index"])
+                        d_path, draft = drafts[idx]
+                        all_drafts = [item[1] for item in drafts]
+                        subj, next_body, strategy = compose_followup_draft(profile_dir, draft, all_drafts)
+                        draft["subject"] = subj
+                        draft["body"] = next_body
+                        draft["strategy"] = strategy
+                        draft["status"] = "draft"
+                        draft["approved"] = False
+                        save_draft(d_path, draft)
+                        neg = build_negotiation_state(profile_dir, drafts_dir)
+                    self._send_json(HTTPStatus.OK, {"draft": draft, "negotiation": neg})
                     return
 
                 if route == "/api/form/inspect":
@@ -1138,6 +1490,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_chk = sub.add_parser("check-replies", help="Check inbox for dealer replies and log quotes")
     p_chk.add_argument("profile_dir", type=Path)
+    p_chk.add_argument("--drafts-dir", type=Path, default=None)
 
     p_rev = sub.add_parser("review", help="Launch interactive Mini GUI to review, edit, approve, and send emails")
     p_rev.add_argument("profile_dir", type=Path)

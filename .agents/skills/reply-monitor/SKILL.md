@@ -19,12 +19,12 @@ Monitor and parse dealer responses cleanly **only when requested by the buyer** 
 ## Workflow
 
 1. **Collect Dealer Replies**:
-   - **Dedicated Car-Shopping Inbox (Automated)**: when email login is configured inside the Quote Outreach Mini GUI, run `python scripts/mail_manager.py check-replies data/<profile>` to scan unread replies, match sender/VINs, and extract quoted OTD, selling price, doc fee, and add-on amounts.
-   - **Web Form / Browser Inbox Fallback**: if the buyer submitted dealer web contact forms and reads replies directly in Gmail/Outlook Web (without an app passcode), let them paste the dealer's email reply into chat and parse every line item directly into `data/<profile>/quotes.toml`.
-2. **Record Verified Quotes (`data/<profile>/quotes.toml`)**:
+   - **Dedicated Car-Shopping Inbox (Automated or 1-Click in Mini GUI)**: when email login is configured, click **Check Replies** inside the Quote Outreach Mini GUI (or run `python scripts/mail_manager.py check-replies data/<profile>`). It reads both plain-text and HTML-only dealer emails, matches VINs/dealer domains across email-sent and contact-form-submitted drafts, saves reply excerpts + `Reply-To` addresses back onto each draft, and logs extracted OTD/selling/doc/add-on figures into `data/<profile>/quotes.toml`.
+   - **Web Form / Browser Inbox Fallback**: if the buyer reads replies directly in Gmail/Outlook Web without an app passcode, let them paste the dealer's email reply into chat and parse every line item directly into `data/<profile>/quotes.toml`.
+2. **Wait-Timing Discipline Before Countering**:
+   - Do **not** advise immediate Round 2 counter-offers if several contacted dealers haven't replied yet or replies only ask for a phone call. Recommend waiting for peer written OTD quotes first, while offering a polite **Draft Email-Only Reply** for phone-deflection messages.
+3. **Record Verified Quotes (`data/<profile>/quotes.toml`)**:
    - Add or update `[[quotes]]` entries (`listing_id`, `quoted_selling_price_usd`, `quoted_otd_usd`, `rebates_included_usd`, `addons_usd`, `doc_fee_usd`, `valid_until`, `notes`, `retrieved`).
-3. **Re-Rank & Compare (`python -m carkit data/<profile> --draft-emails`)**:
-   - Re-run `carkit` so written dealer quotes replace estimated prices in `out/<profile>/report.md` and `out/<profile>/results.json`.
-   - Summarize in concise chat output: who gave an honest written OTD vs who added hidden fees, and who now ranks #1 on Net Effective Cost.
-4. **Draft Round 2 Counter-Offers**:
-   - For dealers that replied above the lowest verified competing OTD (or added dealer add-ons), prepare polite Round 2 replies referencing the competing written OTD figure (without disclosing dealer identity) or asking to strip optional add-ons, then launch the Quote Outreach Mini GUI (`python scripts/mail_manager.py review data/<profile> out/<profile>/outreach_drafts`) for review and approval before sending or filling forms.
+4. **Re-Rank & Draft Competitive Counters in the Same Mini GUI**:
+   - Re-run `python -m carkit data/<profile> --draft-emails --conquest` so written dealer quotes replace estimated prices in `out/<profile>/report.md` and `out/<profile>/results.json`.
+   - Use **Draft Counter / Follow-Up** inside the Quote Outreach Mini GUI (following `dealer-negotiation`) to generate competing-OTD counter-offers (`Re: ...` threaded replies when `to_email` is populated, or web-form text otherwise) so every Round 1 quote request, reply, follow-up, and Round 2 counter lives cleanly in one review window for explicit approval before sending.
