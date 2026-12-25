@@ -326,6 +326,11 @@ def _build_inspect_summary(
         if row.get("adjusted_for_limit")
     ]
     over_limit = [row["label"].replace("*", "").strip() for row in rows if row.get("over_limit")]
+    required_checkboxes = [
+        {"box_name": row["box_name"], "label": row["label"]}
+        for row in rows
+        if row.get("role") == "checkbox" and row.get("required")
+    ]
     if dynamic:
         badge = "Embedded Frame Form" if cross_origin_frames > 0 else "Form Detected (Browser Page)"
         if cross_origin_frames > 0:
@@ -341,7 +346,7 @@ def _build_inspect_summary(
         elif adjusted_notes:
             note = f"Auto-condensed to fit dealer character limit: {'; '.join(adjusted_notes)}."
         else:
-            note = "All mapped boxes above fit site limits. Choose Fill Only to review in Chrome, or Fill & Submit to submit now."
+            note = "All mapped boxes above fit site limits. Choose Fill Only to review in Chrome, or Fill & Submit to submit silently in background."
     return {
         "status": "dynamic_form" if dynamic else "form_detected",
         "badge": badge,
@@ -351,6 +356,7 @@ def _build_inspect_summary(
         "note": note,
         "fields": rows,
         "missing_required_fields": missing_req,
+        "required_checkboxes": required_checkboxes,
         "adjusted_fields": adjusted_notes,
         "over_limit_fields": over_limit,
         "ready_to_fill": bool(rows and not missing_req and not over_limit),
@@ -449,6 +455,8 @@ def _build_role_rows_from_raw(
     detected_roles = {item[2] for item in mapped}
     for field, label_text, role, friendly in mapped:
         if role == "full_name" and {"first_name", "last_name"}.issubset(detected_roles):
+            continue
+        if role == "checkbox" and not field.get("required"):
             continue
         if role == "other" and not field.get("required"):
             continue
@@ -581,10 +589,19 @@ class _CdpConnection:
         )
 
 
+def _deny_browser_permissions(cdp: _CdpConnection) -> None:
+    """Block geolocation and notification browser prompts via DevTools before page scripts trigger them."""
+    for perm_name in ("geolocation", "notifications"):
+        try:
+            cdp.call("Browser.setPermission", {"permission": {"name": perm_name}, "setting": "denied"})
+        except (OSError, RuntimeError, ValueError):
+            continue
+
+
 def _reveal_dealer_form_modals(cdp: _CdpConnection) -> None:
     """Click progressive CTA, tab, and department modal buttons so hidden contact inputs render visibly."""
     for regex_src in (
-        "^(send us a message|confirm availability|check availability|get quote|get e-?price|e-?price|message us|email us|inquire|request info|contact sales|contact us)$",
+        "^(send us a message|confirm availability|check availability|get quote|get e-?price|e-?price|message us|email us|inquire|request info|contact sales)$",
         "^(sales|internet sales|new car sales|general inquiry)$",
     ):
         probe = cdp.eval(_collect_inputs_script())
@@ -592,8 +609,11 @@ def _reveal_dealer_form_modals(cdp: _CdpConnection) -> None:
             return
         coords = cdp.eval(f"""(() => {{
   const rx = new RegExp({json.dumps(regex_src)}, "i");
-  const candidates = Array.from(document.querySelectorAll("a, button, [role='tab'], [role='button']"));
+  const candidates = Array.from(document.querySelectorAll("button, [role='tab'], [role='button'], a"));
   const target = candidates.find(el => {{
+    if (el.closest("header, nav, footer")) return false;
+    const href = (el.getAttribute("href") || "").trim();
+    if (el.tagName === "A" && href && href !== "#" && !href.startsWith("#") && !href.startsWith("javascript:") && href === location.pathname) return false;
     const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
     const cs = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
@@ -720,6 +740,10 @@ def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, A
         [
             browser_exe,
             "--headless=new",
+            "--deny-permission-prompts",
+            "--disable-notifications",
+            "--disable-geolocation",
+            "--use-fake-ui-for-media-stream",
             "--window-size=1280,900",
             "--remote-allow-origins=*",
             f"--remote-debugging-port={port}",
@@ -736,10 +760,12 @@ def _probe_dynamic_form_via_browser(target_url: str) -> tuple[tuple[tuple[str, A
         if not ws_url:
             return (), False, 0
         cdp = _CdpConnection(ws_url)
+        _deny_browser_permissions(cdp)
         try:
             cta_probe = (
                 "Boolean(Array.from(document.querySelectorAll('a,button,[role=tab],[role=button]')).find(el => "
-                "/^(send us a message|confirm availability|check availability|get quote|get e-?price|e-?price|message us|email us|inquire|request info|contact sales|contact us)$/i"
+                "!el.closest('header,nav,footer') && "
+                "/^(send us a message|confirm availability|check availability|get quote|get e-?price|e-?price|message us|email us|inquire|request info|contact sales)$/i"
                 ".test((el.textContent||'').replace(/\\s+/g,' ').trim()) && el.getBoundingClientRect().width > 12))"
             )
             for _ in range(20):
@@ -886,7 +912,7 @@ _AUTOFILL_BODY_JS = """
   const visibleCandidates = inputs.filter(pair => {
     const el = pair.el;
     const ftype = (el.type || el.tagName || "").toLowerCase();
-    if (["hidden", "submit", "button", "reset", "image", "file", "checkbox"].includes(ftype)) return false;
+    if (["hidden", "submit", "button", "reset", "image", "file"].includes(ftype)) return false;
     const rect = el.getBoundingClientRect();
     const cs = window.getComputedStyle(el);
     if (rect.width < 4 || rect.height < 4 || rect.right <= 2 || rect.left < -50) return false;
@@ -946,6 +972,19 @@ _AUTOFILL_BODY_JS = """
     const attrMax = parseInt(el.getAttribute("data-val-length-max") || el.getAttribute("ng-maxlength") || "0", 10) || 0;
     const maxLen = el.maxLength && el.maxLength > 0 && el.maxLength < 100000 ? el.maxLength : attrMax;
     const isReq = Boolean(el.required || el.getAttribute("aria-required") === "true" || (el.placeholder || "").includes("*") || lbl.includes("*"));
+
+    if (ftype === "checkbox") {
+      if (isReq) {
+        if (cfg.ack_required_checkbox && !el.checked) {
+          el.click();
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          filled.push({ label: lbl.trim() || "Required Consent", name: el.name || el.id || "consent", role: "checkbox", value: "Checked", char_count: 7, max_length: 0 });
+        } else if (!el.checked) {
+          missingRequired.push(lbl.trim() || "Required consent checkbox");
+        }
+      }
+      continue;
+    }
 
     if (ftype === "radio") {
       const groupKey = el.name || "preferred_contact";
@@ -1033,7 +1072,11 @@ def _build_compact_presets(draft: dict[str, Any], contact: dict[str, str]) -> tu
     return raw_msg, presets
 
 
-def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str]) -> str:
+def _build_browser_autofill_script(
+    draft: dict[str, Any],
+    contact: dict[str, str],
+    consent_acknowledged: bool = False,
+) -> str:
     raw_msg, presets = _build_compact_presets(draft, contact)
     payload = {
         "first_name": str(contact.get("first_name", "")).strip(),
@@ -1047,6 +1090,7 @@ def _build_browser_autofill_script(draft: dict[str, Any], contact: dict[str, str
         "subject": str(draft.get("subject", "")).strip(),
         "message": raw_msg,
         "message_presets": presets,
+        "ack_required_checkbox": bool(consent_acknowledged),
         "honeypots": list(HONEYPOT_TOKENS),
     }
     return _AUTOFILL_BODY_JS.replace("__CFG_JSON__", json.dumps(payload))
@@ -1099,9 +1143,12 @@ def _build_post_fill_validation_script(compact_300: str, compact_250: str) -> st
 
 def _build_submit_button_coords_script() -> str:
     return """(() => {
-  const rx = /^(submit|send|send message|send request|request quote|get quote|get e-?price|confirm availability|submit inquiry)$/i;
-  const activeForm = Array.from(document.querySelectorAll("form")).find(f => f.querySelector("textarea, input[type='email']"));
-  const root = activeForm || document;
+  const rx = /^(submit|send|send message|send request|send inquiry|request quote|get quote|get e-?price|confirm availability|submit inquiry|submit form|let'?s talk)$/i;
+  const rankedForms = Array.from(document.querySelectorAll("form")).map(f => ({
+    form: f,
+    score: f.querySelectorAll("textarea, input[type='email'], input[name*='first' i], input[name*='comment' i]").length,
+  })).sort((a, b) => b.score - a.score);
+  const root = (rankedForms[0] && rankedForms[0].score > 0) ? rankedForms[0].form : document;
   const candidates = Array.from(root.querySelectorAll("button[type='submit'], input[type='submit'], button"));
   const target = candidates.find(el => {
     if (el.disabled) return false;
@@ -1118,30 +1165,87 @@ def _build_submit_button_coords_script() -> str:
 })()"""
 
 
+def _build_post_submit_confirm_script(pre_url: str) -> str:
+    pre_json = json.dumps(pre_url)
+    return f"""(() => {{
+  const preUrl = {pre_json};
+  const errRx = /character limit|too long|exceed|invalid|required|please enter|must be|maximum|error/i;
+  const confirmRx = /thank you|thanks for|we received|will be in touch|will contact|message sent|has been sent|has been submitted|inquiry sent|request submitted|successfully submitted|confirmation/i;
+  const captchaChallenge = Boolean(document.querySelector("iframe[src*='recaptcha/api2/bframe'], .g-recaptcha:not([style*='display: none']), iframe[src*='turnstile']"));
+  const bodyText = (document.body ? document.body.innerText : "").replace(/\\s+/g, " ").trim();
+  const forms = Array.from(document.querySelectorAll("form")).filter(f => f.querySelector("textarea, input[type='email']"));
+  const formVisible = forms.some(f => {{
+    const r = f.getBoundingClientRect();
+    return r.width > 20 && r.height > 20 && window.getComputedStyle(f).display !== "none";
+  }});
+  const activeTa = forms.flatMap(f => Array.from(f.querySelectorAll("textarea"))).find(t => t.getBoundingClientRect().width > 20);
+  const taEmpty = !activeTa || activeTa.value.trim() === "";
+  const urlChanged = location.href !== preUrl && !location.href.startsWith(preUrl + "#");
+  const errMsgs = [];
+  for (const root of (forms.length ? forms : [document])) {{
+    for (const errEl of root.querySelectorAll(".field-validation-error, .invalid-feedback, .error-message, [role='alert']")) {{
+      const r = errEl.getBoundingClientRect();
+      const t = (errEl.textContent || "").replace(/\\s+/g, " ").trim();
+      if (r.width > 0 && r.height > 0 && errRx.test(t)) errMsgs.push(t);
+    }}
+  }}
+  const hasConfirmText = confirmRx.test(bodyText);
+  const confirmed = !captchaChallenge && errMsgs.length === 0 && (urlChanged || (hasConfirmText && (!formVisible || taEmpty)) || (!formVisible && hasConfirmText));
+  return {{ confirmed, captchaChallenge, errMsgs, urlChanged, hasConfirmText, formVisible, taEmpty }};
+}})()"""
+
+
+def _verify_submission_after_click(
+    cdp: _CdpConnection,
+    pre_url: str,
+    validation_script: str,
+) -> tuple[bool, bool, list[str]]:
+    """Poll briefly after clicking Submit to verify real confirmation instead of assuming click succeeded."""
+    confirm_script = _build_post_submit_confirm_script(pre_url)
+    for _ in range(15):
+        time.sleep(0.4)
+        status = cdp.eval(confirm_script)
+        if not isinstance(status, dict):
+            continue
+        if status.get("captchaChallenge"):
+            return False, True, []
+        if status.get("errMsgs"):
+            return False, False, list(status["errMsgs"])
+        if status.get("confirmed"):
+            return True, False, []
+    post_validation = cdp.eval(validation_script)
+    if isinstance(post_validation, dict) and post_validation.get("errors"):
+        return False, False, list(post_validation["errors"])
+    return False, False, []
+
+
 def _run_cdp_autofill_loop(
     ws_url: str,
     draft: dict[str, Any],
     contact: dict[str, str],
     submit: bool,
-) -> tuple[dict[str, Any] | None, list[str], bool]:
-    """Wait for form inputs to mount via CDP, pre-fill them, validate limits, and optionally click Submit."""
+    consent_acknowledged: bool = False,
+) -> tuple[dict[str, Any] | None, list[str], bool, bool]:
+    """Wait for form inputs to mount via CDP, pre-fill them, validate limits, and verify submission if requested."""
     cdp = _CdpConnection(ws_url)
-    script = _build_browser_autofill_script(draft, contact)
+    _deny_browser_permissions(cdp)
+    script = _build_browser_autofill_script(draft, contact, consent_acknowledged=consent_acknowledged)
     _, presets = _build_compact_presets(draft, contact)
     validation_script = _build_post_fill_validation_script(presets["300"], presets["250"])
     result: dict[str, Any] | None = None
     validation_errors: list[str] = []
     submitted = False
+    post_captcha = False
     try:
         cdp.call("Page.bringToFront")
         for step in range(25):
             try:
-                if step in (3, 7, 11, 15):
+                if step in (4, 9, 14, 19):
                     _reveal_dealer_form_modals(cdp)
                 probe = cdp.eval(script)
                 if isinstance(probe, dict) and probe.get("filled"):
                     result = probe
-                    time.sleep(0.3)
+                    time.sleep(0.35)
                     validation_result = cdp.eval(validation_script)
                     if isinstance(validation_result, dict):
                         validation_errors = list(validation_result.get("errors", []))
@@ -1150,24 +1254,56 @@ def _run_cdp_autofill_loop(
                     if submit and not captcha_now and not missing_now and not validation_errors:
                         submit_coords = cdp.eval(_build_submit_button_coords_script())
                         if isinstance(submit_coords, dict) and submit_coords.get("x") and submit_coords.get("y"):
+                            pre_url = str(cdp.eval("location.href") or "")
                             cdp.click_point(int(submit_coords["x"]), int(submit_coords["y"]))
-                            time.sleep(0.9)
-                            submitted = True
+                            submitted, post_captcha, post_errs = _verify_submission_after_click(
+                                cdp, pre_url, validation_script
+                            )
+                            if post_errs:
+                                validation_errors = post_errs
                     break
             except (OSError, RuntimeError, ValueError):
                 result = None
             time.sleep(0.35)
     finally:
         cdp.close()
-    return result, validation_errors, submitted
+    return result, validation_errors, submitted, post_captcha
 
 
-def _resolve_browser_ws_url(target_url: str, browser_exe: str) -> str:
-    """Attach to an existing CarFinder Chrome session or launch a new window and return its CDP WebSocket URL."""
+def _resolve_browser_session(
+    target_url: str,
+    browser_exe: str,
+    headless: bool,
+) -> tuple[str, subprocess.Popen[bytes] | None, Path | None]:
+    """Attach to an open CarFinder browser session (non-headless) or spawn an isolated headless Chrome session."""
     debug_port = _reserve_free_port()
+    base_flags = [
+        browser_exe,
+        "--deny-permission-prompts",
+        "--disable-notifications",
+        "--disable-geolocation",
+        "--use-fake-ui-for-media-stream",
+        "--window-size=1280,900",
+        "--remote-allow-origins=*",
+        "--no-first-run",
+    ]
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+    if headless:
+        temp_prof = Path(tempfile.mkdtemp(prefix="carfinder_submit_"))
+        proc = subprocess.Popen(
+            [*base_flags, "--headless=new", f"--remote-debugging-port={debug_port}", f"--user-data-dir={temp_prof}", target_url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **kwargs,
+        )
+        ws_url = _wait_for_cdp_ws_url(debug_port, attempts=30)
+        return ws_url, proc, temp_prof
+
     prof_dir = Path(tempfile.gettempdir()) / "carfinder_form_browser"
     prof_dir.mkdir(parents=True, exist_ok=True)
-
     active_port_file = prof_dir / "DevToolsActivePort"
     if active_port_file.exists():
         try:
@@ -1179,27 +1315,15 @@ def _resolve_browser_ws_url(target_url: str, browser_exe: str) -> str:
                 created = json.loads(res.read().decode("utf-8"))
                 ws_url = str(created.get("webSocketDebuggerUrl", ""))
                 if ws_url:
-                    return ws_url
+                    return ws_url, None, None
         except (OSError, ValueError, http.client.HTTPException, IndexError):
-            ws_url = ""
+            active_port_file.unlink(missing_ok=True)
 
-    kwargs: dict[str, Any] = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     subprocess.Popen(
-        [
-            browser_exe,
-            "--window-size=1280,900",
-            "--remote-allow-origins=*",
-            f"--remote-debugging-port={debug_port}",
-            f"--user-data-dir={prof_dir}",
-            "--no-first-run",
-            "--new-window",
-            target_url,
-        ],
+        [*base_flags, f"--remote-debugging-port={debug_port}", f"--user-data-dir={prof_dir}", "--new-window", target_url],
         **kwargs,
     )
-    return _wait_for_cdp_ws_url(debug_port, attempts=30)
+    return _wait_for_cdp_ws_url(debug_port, attempts=30), None, None
 
 
 def _empty_fill_response(target_url: str, message: str) -> dict[str, Any]:
@@ -1221,30 +1345,55 @@ def fill_contact_form_in_browser(
     contact: dict[str, str],
     browser_exe: str | None,
     submit: bool = False,
+    consent_acknowledged: bool = False,
 ) -> dict[str, Any]:
-    """Open a full browser window to the dealer contact page, auto-fill visible boxes, and optionally submit."""
+    """Open Chrome (headless when submitting, windowed for manual review) and auto-fill dealer contact fields."""
     if not target_url.startswith("https://"):
         raise ValueError("Only https dealer contact pages can be opened.")
     if not browser_exe:
         webbrowser.open(target_url)
         return _empty_fill_response(target_url, "Opened contact page in your default browser.")
 
-    ws_url = _resolve_browser_ws_url(target_url, browser_exe)
-    if not ws_url:
-        return _empty_fill_response(target_url, "Opened contact page in your browser (ready for manual review or paste).")
+    ws_url, headless_proc, temp_prof = _resolve_browser_session(target_url, browser_exe, headless=submit)
+    try:
+        if not ws_url:
+            return _empty_fill_response(target_url, "Could not connect to browser page; try Fill Only (Review in Browser).")
 
-    result, validation_errors, submitted = _run_cdp_autofill_loop(ws_url, draft, contact, submit)
+        result, validation_errors, submitted, post_captcha = _run_cdp_autofill_loop(
+            ws_url,
+            draft,
+            contact,
+            submit=submit,
+            consent_acknowledged=consent_acknowledged,
+        )
+    finally:
+        if headless_proc is not None:
+            headless_proc.kill()
+        if temp_prof is not None:
+            shutil.rmtree(temp_prof, ignore_errors=True)
+
     filled_fields = result.get("filled", []) if result else []
     missing_req = result.get("missingRequired", []) if result else []
-    has_captcha = bool(result.get("hasCaptcha", False)) if result else False
+    has_captcha = bool((result.get("hasCaptcha", False) if result else False) or post_captcha)
     if submitted:
-        msg = f"Filled {len(filled_fields)} boxes and clicked Submit on the dealer contact form."
+        msg = f"Confirmed submitted: filled {len(filled_fields)} boxes on {draft.get('dealer_name', 'dealer')} and received page confirmation."
+    elif submit:
+        if post_captcha or has_captcha:
+            msg = "Submission paused: dealer requested human verification. Choose Fill Only (Review in Browser) to solve and submit."
+        elif missing_req:
+            msg = f"Not submitted: missing required field(s) on this dealer form: {', '.join(missing_req)}."
+        elif validation_errors:
+            msg = f"Not submitted: dealer form reported: {'; '.join(validation_errors[:2])}."
+        elif filled_fields:
+            msg = f"Filled {len(filled_fields)} boxes and clicked Submit, but the dealer page did not confirm acceptance. Try Fill Only (Review in Browser) to submit manually."
+        else:
+            msg = "Could not detect active input boxes in background mode. Try Fill Only (Review in Browser)."
     elif filled_fields:
         msg = f"Filled {len(filled_fields)} boxes on the dealer contact form."
         if missing_req:
             msg += f" Still needed on this form: {', '.join(missing_req)}."
         elif validation_errors:
-            msg += f" Notice from form: {'; '.join(validation_errors[:2])}."
+            msg += f" Form check: {'; '.join(validation_errors[:2])}."
         elif has_captcha:
             msg += " Complete the human-verification check in the browser window and click Submit."
         else:

@@ -508,7 +508,7 @@ class ScriptTests(unittest.TestCase):
                 ) as mock_submit:
                     req_sub = urllib.request.Request(
                         f"{base}/api/form/fill",
-                        data=json.dumps({"index": 0, "submit": True}).encode(),
+                        data=json.dumps({"index": 0, "submit": True, "consent_acknowledged": True}).encode(),
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
@@ -518,9 +518,23 @@ class ScriptTests(unittest.TestCase):
                 self.assertEqual(res_sub["draft"]["status"], "sent")
                 self.assertTrue(res_sub["draft"]["approved"])
                 self.assertTrue(mock_submit.call_args.kwargs["submit"])
+                self.assertTrue(mock_submit.call_args.kwargs["consent_acknowledged"])
             finally:
                 server.shutdown()
                 server.server_close()
+
+        consent_html = """<!doctype html><html><body><form>
+          <input type="text" name="FirstName" required>
+          <input type="email" name="Email" required>
+          <input type="checkbox" id="agree_req" name="HyundaiAgree" required>
+          <label for="agree_req">I agree to terms</label>
+          <input type="checkbox" id="promo_opt" name="TCPA_OptIn">
+          <label for="promo_opt">Send promos</label>
+          <textarea name="Comments"></textarea>
+        </form></body></html>"""
+        consent_parsed = parse_html_form_fields(consent_html, "https://dealer.example.com/contact", draft, contact)
+        self.assertEqual(len(consent_parsed["required_checkboxes"]), 1)
+        self.assertIn("I agree to terms", consent_parsed["required_checkboxes"][0]["box_name"])
 
 
 if __name__ == "__main__":

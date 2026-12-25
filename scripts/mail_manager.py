@@ -649,12 +649,14 @@ def _create_review_server(profile_dir: Path, drafts_dir: Path) -> tuple[Threadin
                         contact = load_contact_profile(profile_dir)
                     target_url = str(body.get("form_url") or resolve_form_url(draft)).strip()
                     want_submit = bool(body.get("submit", False))
+                    consent_ack = bool(body.get("consent_acknowledged", False))
                     result = fill_contact_form_in_browser(
                         target_url,
                         draft,
                         contact,
                         find_chromium_executable(),
                         submit=want_submit,
+                        consent_acknowledged=consent_ack,
                     )
                     if result.get("submitted"):
                         with lock:

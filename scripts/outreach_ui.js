@@ -326,6 +326,11 @@
       createNode("div", { class: "mapping-phone-row" }, [inputMappingPhone, btnMappingSavePhone]),
     ]);
     const mappingTable = createNode("div", { class: "mapping-table", id: "mapping-table" });
+    const inputMappingConsent = createNode("input", { id: "input-mapping-consent", type: "checkbox" });
+    const mappingConsentLabel = createNode("label", { for: "input-mapping-consent", id: "mapping-consent-label", text: "I agree to check the dealer's required consent box before submitting." });
+    const mappingConsentBox = createNode("div", { class: "mapping-phone-fix", id: "mapping-consent-box", hidden: true }, [
+      createNode("div", { class: "mapping-phone-row" }, [inputMappingConsent, mappingConsentLabel]),
+    ]);
     const btnMappingCancel = makeButton("btn-mapping-cancel", "Back to Edits", "Cancel and edit draft or contact details", "", "frequent");
     const btnMappingFillOnly = makeButton(
       "btn-mapping-fill-only",
@@ -337,7 +342,7 @@
     const btnMappingFillSubmit = makeButton(
       "btn-mapping-fill-submit",
       "Fill & Submit",
-      "Open this dealer contact form in Chrome, fill all fields, and submit when no security check blocks submission",
+      "Run Chrome silently in the background, fill all fields, submit, and confirm receipt before marking Sent",
       "ui-btn-primary",
       "rare"
     );
@@ -346,6 +351,7 @@
       mappingDesc,
       mappingPhoneBox,
       mappingTable,
+      mappingConsentBox,
       createNode("div", { class: "modal-actions" }, [btnMappingCancel, btnMappingFillOnly, btnMappingFillSubmit]),
     ]);
 
@@ -428,6 +434,9 @@
       inputMappingPhone: inputMappingPhone,
       btnMappingSavePhone: btnMappingSavePhone,
       mappingTable: mappingTable,
+      mappingConsentBox: mappingConsentBox,
+      inputMappingConsent: inputMappingConsent,
+      mappingConsentLabel: mappingConsentLabel,
       btnMappingCancel: btnMappingCancel,
       btnMappingFillOnly: btnMappingFillOnly,
       btnMappingFillSubmit: btnMappingFillSubmit,
@@ -933,15 +942,24 @@
       ]);
       elements.mappingTable.appendChild(row);
     });
+    const reqBoxes = Array.isArray(preview.required_checkboxes) ? preview.required_checkboxes : [];
+    elements.mappingConsentBox.hidden = reqBoxes.length === 0;
+    elements.inputMappingConsent.checked = false;
+    if (reqBoxes.length > 0) {
+      elements.mappingConsentLabel.textContent = `Check required dealer consent box to allow Submit: ${(reqBoxes[0].label || "Required consent").slice(0, 180)}`;
+    }
     elements.btnMappingFillOnly.disabled = Boolean(missingReq.length > 0 || !preview.form_url);
-    const submitBlocked = Boolean(missingReq.length > 0 || !preview.form_url || preview.has_captcha);
+    const needsConsentAck = reqBoxes.length > 0 && !elements.inputMappingConsent.checked;
+    const submitBlocked = Boolean(missingReq.length > 0 || !preview.form_url || preview.has_captcha || needsConsentAck);
     elements.btnMappingFillSubmit.disabled = submitBlocked;
     if (preview.has_captcha) {
       elements.btnMappingFillSubmit.title = "Dealer uses human verification: choose Fill Only (Review in Browser) and submit after solving.";
     } else if (missingReq.length > 0) {
       elements.btnMappingFillSubmit.title = `Add required ${missingReq.join(", ")} above first.`;
+    } else if (needsConsentAck) {
+      elements.btnMappingFillSubmit.title = "Tick the required dealer consent box above before Fill & Submit.";
     } else {
-      elements.btnMappingFillSubmit.title = "Open in Chrome, fill all mapped fields, and click Submit automatically.";
+      elements.btnMappingFillSubmit.title = "Run Chrome silently in the background, fill all mapped fields, submit, and confirm acceptance.";
     }
   }
 
@@ -952,6 +970,7 @@
     elements.mappingTitle.textContent = `Checking Form: ${draft.dealer_name || draft.listing_id}`;
     elements.mappingDesc.textContent = "Inspecting detected form boxes and character limits...";
     elements.mappingPhoneBox.hidden = true;
+    elements.mappingConsentBox.hidden = true;
     elements.mappingTable.textContent = "";
     elements.btnMappingFillOnly.disabled = true;
     elements.btnMappingFillSubmit.disabled = true;
@@ -1078,24 +1097,34 @@
       }
     });
 
-    async function fillCurrentDraftInBrowser(submitAfterFill) {
+    async function fillCurrentDraftInBrowser(submitAfterFill, consentAcknowledged) {
       await saveCurrentIfDirty();
       elements.btnApprove.disabled = true;
-      elements.btnApprove.textContent = submitAfterFill ? "Filling & Submitting..." : "Opening & Filling...";
+      elements.btnApprove.textContent = submitAfterFill ? "Submitting in Background..." : "Opening & Filling...";
       try {
         const formHref = elements.formUrlLink.hidden ? "" : elements.formUrlLink.getAttribute("href");
         const res = await apiRequest("/api/form/fill", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ index: state.selectedIndex, form_url: formHref, submit: Boolean(submitAfterFill) }),
+          body: JSON.stringify({
+            index: state.selectedIndex,
+            form_url: formHref,
+            submit: Boolean(submitAfterFill),
+            consent_acknowledged: Boolean(consentAcknowledged),
+          }),
         });
         if (res.draft) {
           state.drafts[state.selectedIndex] = res.draft;
         }
         renderSidebar();
         renderEditor();
-        pulseConfirm(elements.btnApprove);
-        showStatus(elements.globalStatus, res.message, res.submitted ? "success" : res.has_captcha ? "info" : "success");
+        if (!submitAfterFill || res.submitted) {
+          pulseConfirm(elements.btnApprove);
+        }
+        const tone = submitAfterFill
+          ? (res.submitted ? "success" : res.has_captcha ? "info" : "error")
+          : (res.has_captcha ? "info" : "success");
+        showStatus(elements.globalStatus, res.message, tone);
       } catch (err) {
         showStatus(elements.globalStatus, err.message, "error");
       } finally {
@@ -1147,16 +1176,29 @@
       }
     });
 
+    elements.inputMappingConsent.addEventListener("change", function () {
+      const currentDraft = state.drafts[state.selectedIndex];
+      if (!currentDraft) return;
+      const preview = state.formPreviews[formCacheKey(currentDraft)];
+      if (!preview) return;
+      const missingReq = Array.isArray(preview.missing_required_fields) ? preview.missing_required_fields : [];
+      const reqBoxes = Array.isArray(preview.required_checkboxes) ? preview.required_checkboxes : [];
+      const needsConsentAck = reqBoxes.length > 0 && !elements.inputMappingConsent.checked;
+      elements.btnMappingFillSubmit.disabled = Boolean(missingReq.length > 0 || !preview.form_url || preview.has_captcha || needsConsentAck);
+    });
+
     elements.btnMappingFillOnly.addEventListener("click", async function () {
+      const consentAck = Boolean(elements.inputMappingConsent.checked);
       closeMappingModal();
       await saveDraftToServer({ approved: true, status: "draft" });
-      await fillCurrentDraftInBrowser(false);
+      await fillCurrentDraftInBrowser(false, consentAck);
     });
 
     elements.btnMappingFillSubmit.addEventListener("click", async function () {
+      const consentAck = Boolean(elements.inputMappingConsent.checked);
       closeMappingModal();
       await saveDraftToServer({ approved: true, status: "draft" });
-      await fillCurrentDraftInBrowser(true);
+      await fillCurrentDraftInBrowser(true, consentAck);
     });
 
     elements.btnToggleSetup.addEventListener("click", function () {
