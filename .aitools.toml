@@ -1,0 +1,3 @@
+# AI-driven car search and evaluation toolkit (CLI + skills, no distributed desktop app).
+[linter]
+disable = [101, 102, 106, 107]

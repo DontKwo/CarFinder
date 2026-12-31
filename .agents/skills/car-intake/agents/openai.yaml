@@ -1,0 +1,3 @@
+interface:
+  display_name: "Car Intake"
+  short_description: "Gather buyer constraints, ask make-or-break questions, and initialize profile configs."

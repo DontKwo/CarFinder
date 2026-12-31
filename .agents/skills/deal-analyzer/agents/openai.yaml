@@ -1,0 +1,3 @@
+interface:
+  display_name: "Deal Analyzer"
+  short_description: "Run carkit OTD, TCO, feature scoring, sensitivity, and negotiation analysis."

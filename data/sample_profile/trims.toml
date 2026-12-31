@@ -1,0 +1,62 @@
+[[trims]]
+id = "sample_compact_hybrid_top"
+make = "SampleMotors"
+model = "Horizon Hybrid"
+year = 2026
+trim = "Touring AWD"
+drivetrain = "awd"
+powertrain = "hybrid"
+msrp_usd = 40500.0
+destination_usd = 1395.0
+oem_cash_rebate_usd = 1000.0
+promo_apr = 0.029
+promo_term_months = 60
+promo_forfeits_rebate_usd = 1000.0
+mpg_city = 37.0
+mpg_highway = 36.0
+mpg_combined = 37.0
+fuel_type = "regular"
+cargo_behind_2nd_cuft = 38.5
+cargo_max_cuft = 72.0
+interior_score = 8.4
+reliability_score = 8.2
+residual_5yr_frac = 0.57
+features = [
+  "hybrid",
+  "awd",
+  "360_camera",
+  "leather_or_synthetic",
+  "ventilated_seats",
+  "heated_steering_wheel",
+  "hud",
+  "panoramic_sunroof",
+  "wireless_carplay",
+]
+research_refs = ["sample-spec-01"]
+spec_url = "https://example.com/sample-horizon-hybrid"
+retrieved = "2026-01-15"
+
+[[trims]]
+id = "sample_compact_hybrid_mid"
+make = "SampleMotors"
+model = "Trail Hybrid"
+year = 2025
+trim = "EX AWD"
+drivetrain = "awd"
+powertrain = "hybrid"
+msrp_usd = 35900.0
+destination_usd = 1350.0
+oem_cash_rebate_usd = 500.0
+mpg_city = 40.0
+mpg_highway = 38.0
+mpg_combined = 39.0
+fuel_type = "regular"
+cargo_behind_2nd_cuft = 36.0
+cargo_max_cuft = 68.5
+interior_score = 7.4
+reliability_score = 8.8
+residual_5yr_frac = 0.62
+features = ["hybrid", "awd", "leather_or_synthetic", "wireless_carplay"]
+research_refs = ["sample-spec-02"]
+spec_url = "https://example.com/sample-trail-hybrid"
+retrieved = "2026-01-15"
